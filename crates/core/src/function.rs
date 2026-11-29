@@ -1,4 +1,5 @@
-//! Function blocks: a block whose behaviour is a Rust function in a file next to the pipeline.
+//! Function blocks: a block whose behaviour is a function in a file next to the pipeline, in Rust
+//! (`.rs`, described here) or Python (`.py`, see [`crate::python`]).
 //!
 //! The function's signature is the block's interface, like a MATLAB Function block in Simulink:
 //!
@@ -154,6 +155,41 @@ pub fn signature(src: &str) -> Result<Signature, String> {
     Ok(Signature { inputs, outputs, named })
 }
 
+/// The languages a function block can be written in, chosen by the code file's extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Rust,
+    Python,
+}
+
+impl Lang {
+    /// `.rs` is Rust and `.py` is Python. Other extensions are not code files.
+    pub fn of(file: &Path) -> Option<Lang> {
+        match file.extension()?.to_str()? {
+            "rs" => Some(Lang::Rust),
+            "py" => Some(Lang::Python),
+            _ => None,
+        }
+    }
+}
+
+/// Reads the block interface from a code file's source, in the language its extension names.
+pub fn signature_of(file: &Path, src: &str) -> Result<Signature, String> {
+    match Lang::of(file) {
+        Some(Lang::Rust) => signature(src),
+        Some(Lang::Python) => crate::python::signature(src),
+        None => Err(format!("{} is not a code file: use .rs (Rust) or .py (Python)", file.display())),
+    }
+}
+
+/// A starting point for a new code file in the language of `file`.
+pub fn template_for(file: &Path, id: &str) -> String {
+    match Lang::of(file) {
+        Some(Lang::Python) => crate::python::template(id),
+        _ => template(id),
+    }
+}
+
 /// The ports a block must have for a signature: its inputs, its outputs, and `fail`.
 pub fn ports(sig: &Signature) -> Vec<Port> {
     let port = |name: &str, dir, ty| Port { name: name.to_string(), dir, ty };
@@ -202,7 +238,7 @@ pub fn check(p: &Pipeline, base: Option<&Path>) -> Vec<String> {
         let file = path(base, b);
         let sig = fs::read_to_string(&file)
             .map_err(|e| format!("cannot read {}: {e}", file.display()))
-            .and_then(|src| signature(&src).map_err(|e| format!("{}: {e}", b.source)));
+            .and_then(|src| signature_of(&file, &src).map_err(|e| format!("{}: {e}", b.source)));
         match sig {
             Err(e) => errs.push(format!("{} (function): {e}", b.id)),
             Ok(sig) => {
@@ -266,8 +302,16 @@ fn tail(text: &str, max: usize) -> String {
     text.chars().skip(skip).collect()
 }
 
-/// Compiles the function if its file changed, runs it, and returns its outputs by port name.
+/// Runs a function file, Rust or Python by its extension, and returns its outputs by port name.
 pub fn run(env: &Env, file: &Path, inputs: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
+    match Lang::of(file) {
+        Some(Lang::Python) => crate::python::run(env, file, inputs),
+        _ => run_rust(env, file, inputs),
+    }
+}
+
+/// Compiles a Rust function if its file changed, runs it, and returns its outputs by port name.
+fn run_rust(env: &Env, file: &Path, inputs: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
     let file = file
         .canonicalize()
         .map_err(|e| format!("cannot read {}: {e}", file.display()))?;

@@ -17,7 +17,7 @@ export interface Block {
   skills?: string[];
   command?: string[];
   tools?: string[];
-  /** Function blocks: the Rust file with the block's code. Subsystem blocks: the inner pipeline's
+  /** Function blocks: the Rust (.rs) or Python (.py) file with the block's code. Subsystem blocks: the inner pipeline's
    *  file. Relative to the pipeline file's folder. */
   source?: string;
   ports: Port[];

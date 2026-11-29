@@ -21,7 +21,7 @@ See [docs/design.md](docs/design.md) for the decisions behind it.
 
 ## Model
 
-- **Blocks:** `start`, `step` (a command), `agent` (job role + skills), `function` (Rust code), `subsystem` (another pipeline), `service` (grants tools), `pass`, `fail`.
+- **Blocks:** `start`, `step` (a command), `agent` (job role + skills), `function` (Rust or Python code), `subsystem` (another pipeline), `service` (grants tools), `pass`, `fail`.
 - **Ports:** name + direction (`in`/`out`) + type: `context` (data), `error` (failure) or `transaction` (request/response).
 - **Lines** run from an `out` port to an `in` port of the same type.
 - **An agent's tools** are exactly the tools of the services its transaction ports are wired to.
@@ -49,6 +49,33 @@ pub fn run(issue: &str, research: &str) -> Result<Out, String> {
 - In the editor, "Edit in VS Code" opens the file (it runs `code`, or the command in `SW_PIPELINE_EDITOR`), and "Update ports from code" sets the block's ports from the signature. A pipeline whose ports do not match the code is not valid.
 - The file is compiled with `rustc` on first use and again when it changes, so `rustc` must be on the `PATH` where the pipeline runs. Only the standard library is available.
 - The function runs in the target repository's folder, with `ISSUE2PR_ISSUE` and `ISSUE2PR_BRANCH` in its environment.
+
+### Python
+
+A function block can also be written in Python: the file ends in `.py` ("+ python" in the toolstrip creates one), and the interface works the same way.
+
+```python
+from dataclasses import dataclass
+
+
+@dataclass
+class Out:
+    title: str
+    body: str
+
+
+def run(issue: str, research: str) -> Out:
+    title, _, body = issue.partition("\n")
+    if not body:
+        raise Exception("the issue has no body")
+    return Out(title=title, body=body + "\n" + research)
+```
+
+- Each argument of the top-level `def run` is a context input port. Arguments are `str` (an argument without an annotation counts as `str`).
+- `-> str` (or no return annotation) gives one output port named `out`. `-> Out` gives one output port per annotated field of `class Out`, which can be a dataclass, a `NamedTuple` or a `TypedDict` (then `run` returns a dict).
+- A raised exception goes down the block's `fail` line. A plain `Exception` gives just its message, and other types add the type and line number, like `ValueError: bad input (line 12)`.
+- The ports are read from the source text, so checking a pipeline does not need Python. Running it needs `python3` on the `PATH`, or the interpreter in `SW_PIPELINE_PYTHON`. The code can import any package that interpreter has, and modules next to the file.
+- Library packages copy `.py` files just like `.rs` files.
 
 ## Subsystems
 

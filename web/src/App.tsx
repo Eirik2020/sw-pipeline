@@ -261,7 +261,7 @@ export function App() {
     setDirty(true);
   };
 
-  const add = (kind: Kind) => {
+  const add = (kind: Kind, lang: "rs" | "py" = "rs") => {
     let i = 1;
     while (nodes.some((n) => n.id === `${kind}-${i}`)) i++;
     const b: Block = {
@@ -273,7 +273,7 @@ export function App() {
       ...(kind === "agent" ? { role: "", skills: [] } : {}),
       ...(kind === "step" ? { command: [] } : {}),
       ...(kind === "service" ? { tools: [] } : {}),
-      ...(kind === "function" ? { source: `functions/${kind}-${i}.rs` } : {}),
+      ...(kind === "function" ? { source: `functions/${kind}-${i}.${lang}` } : {}),
       ...(kind === "subsystem" ? { source: `subsystems/${kind}-${i}.toml` } : {}),
     };
     if (kind === "subsystem" && file) {
@@ -592,11 +592,17 @@ export function App() {
           </section>
           <section className="strip-section">
             <div className="strip-tools" role="group" aria-label="Add block">
-              {(["agent", "step", "function", "subsystem", "service", "start", "pass", "fail"] as Kind[]).map((k) => (
-                <button key={k} className="tool" onClick={() => add(k)} aria-label={`Add ${k} block`}>
-                  <span className={`tool-icon mini kind-${k}`} />+ {k}
-                </button>
-              ))}
+              {(["agent", "step", "function", "python", "subsystem", "service", "start", "pass", "fail"] as const).map((k) =>
+                k === "python" ? (
+                  <button key={k} className="tool" onClick={() => add("function", "py")} aria-label="Add Python function block">
+                    <span className="tool-icon mini kind-function" />+ python
+                  </button>
+                ) : (
+                  <button key={k} className="tool" onClick={() => add(k)} aria-label={`Add ${k} block`}>
+                    <span className={`tool-icon mini kind-${k}`} />+ {k}
+                  </button>
+                ),
+              )}
               <button id="lib-open" className="tool" onClick={openLibrary} title="Insert a saved block">
                 <span className="tool-icon">▤</span>
                 Saved

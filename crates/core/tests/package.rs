@@ -73,3 +73,20 @@ fn a_subsystem_is_copied_with_its_inner_pipeline_and_code() {
     package::copy_files(&mut again, &to, &to).unwrap();
     assert_eq!(again.blocks[0].source, "subsystems/loud-2/inner.toml", "a second copy never overwrites the first");
 }
+
+#[test]
+fn a_python_function_keeps_its_language_when_copied() {
+    let root = std::env::temp_dir().join(format!("package-py-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("functions")).unwrap();
+    fs::write(root.join("functions/f.py"), "def run(a: str) -> str:\n    return a\n").unwrap();
+    let ports = vec![
+        port("a", Dir::In, PortType::Context),
+        port("out", Dir::Out, PortType::Context),
+        port("fail", Dir::Out, PortType::Error),
+    ];
+    let mut p = Pipeline { blocks: vec![block("py", Kind::Function, "functions/f.py", ports)], lines: vec![] };
+    package::copy_files(&mut p, &root, &root).unwrap();
+    assert_eq!(p.blocks[0].source, "functions/py.py");
+    assert!(pipeline::function::check(&p, Some(&root)).is_empty());
+}
