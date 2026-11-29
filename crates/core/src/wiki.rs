@@ -7,7 +7,7 @@
 
 use crate::{process, telemetry};
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -40,7 +40,7 @@ pub struct Cited {
 pub struct Entry {
     /// The cited file, relative to the repository root.
     pub path: String,
-    /// The line of the first fragment when the entry was added.
+    /// The line of the longest fragment when the entry was added.
     pub line: usize,
     /// How many lines the cited range covers, 1 for a single line.
     pub lines: usize,
@@ -61,7 +61,7 @@ pub struct Entry {
 /// Whether an entry still matches the code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
-    /// Every fragment is in the file; `line` is where the first one is now.
+    /// Every fragment is in the file; `line` is where the longest one is now.
     Valid { line: usize },
     /// The file or one of the fragments is gone.
     Stale,
@@ -78,6 +78,15 @@ pub struct AddReport {
     pub replaced: usize,
     /// Bullets that do not match the code, and were not kept.
     pub rejected: usize,
+}
+
+/// What `prune` did with the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Stale entries removed.
+    pub removed: usize,
+    /// Entries dropped because another has the same path and snippet.
+    pub merged: usize,
 }
 
 /// The wiki folder of a run. `setting` is `ISSUE2PR_WIKI`: a folder, or `off` or empty for no
@@ -253,11 +262,12 @@ pub fn parse(text: &str) -> Vec<Cited> {
             .copied()
             .take_while(|l| !l.trim().is_empty() && indent(l) > own && citation(l).is_none())
             .collect();
-        let fragments = if block.is_empty() {
+        let mut fragments = if block.is_empty() {
             spans(claim)
         } else {
             block.iter().flat_map(|l| spans(l)).collect()
         };
+        drop_weak(&mut fragments);
         if !fragments.is_empty() {
             let snippet = fragments.join("\n");
             found.push(Cited { path: path.into(), line: number, lines: length, snippet, claim: claim.into() });
@@ -342,8 +352,36 @@ fn collapse(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A single token with at most one punctuation character besides `_` and `:`.
+fn is_weak(fragment: &str) -> bool {
+    let f = fragment.trim();
+    !f.contains(char::is_whitespace)
+        && f.chars().filter(|&c| c.is_ascii_punctuation() && c != '_' && c != ':').count() <= 1
+}
+
+/// Drops the weak fragments, unless there are no others. Keeps the order.
+fn drop_weak<S: AsRef<str>>(fragments: &mut Vec<S>) {
+    if fragments.iter().any(|f| !is_weak(f.as_ref())) {
+        fragments.retain(|f| !is_weak(f.as_ref()));
+    }
+}
+
+/// Where `fragment` is in `text`, overlaps included; with `whole`, only as a whole word.
+fn occurrences<'a>(text: &'a str, fragment: &'a str, whole: bool) -> impl Iterator<Item = usize> + 'a {
+    let step = fragment.chars().next().map_or(1, char::len_utf8);
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    std::iter::successors(text.find(fragment), move |&at| text[at + step..].find(fragment).map(|i| at + step + i))
+        .filter(move |&at| {
+            // A boundary is needed only where the fragment itself ends in a word character.
+            !whole
+                || (!(fragment.starts_with(word) && text[..at].ends_with(word))
+                    && !(fragment.ends_with(word) && text[at + fragment.len()..].starts_with(word)))
+        })
+}
+
 /// Checks an entry against the files on disk under `repo`, the repository root. Whitespace does
-/// not count, and the fragments may be anywhere in the file, in any order.
+/// not count, and the fragments may be anywhere in the file, in any order. When all of them are
+/// weak (single words), each must be there as a whole word.
 pub fn check(repo: &Path, entry: &Entry) -> Status {
     let path = Path::new(&entry.path);
     if !path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
@@ -363,17 +401,17 @@ pub fn check(repo: &Path, entry: &Entry) -> Status {
         }
     }
     let fragments: Vec<String> = entry.snippet.split('\n').map(collapse).filter(|f| !f.is_empty()).collect();
-    let Some(first) = fragments.first() else { return Status::Stale };
-    if !fragments.iter().all(|f| text.contains(f.as_str())) {
+    // The first of the longest ones.
+    let Some(longest) = fragments.iter().min_by_key(|f| std::cmp::Reverse(f.chars().count())) else {
+        return Status::Stale;
+    };
+    let whole = fragments.iter().all(|f| is_weak(f));
+    if !fragments.iter().all(|f| occurrences(&text, f, whole).next().is_some()) {
         return Status::Stale;
     }
     // A fragment starts with a non-blank, so each occurrence starts inside a word.
     let line_at = |at: usize| words[words.partition_point(|&(start, _)| start <= at) - 1].1;
-    let step = first.chars().next().map_or(1, char::len_utf8);
-    let occurrences = std::iter::successors(text.find(first.as_str()), |&at| {
-        text[at + step..].find(first.as_str()).map(|i| at + step + i)
-    });
-    match occurrences.map(line_at).min_by_key(|line| line.abs_diff(entry.line)) {
+    match occurrences(&text, longest, whole).map(line_at).min_by_key(|line| line.abs_diff(entry.line)) {
         Some(line) => Status::Valid { line },
         None => Status::Stale,
     }
@@ -453,15 +491,43 @@ pub fn add(wiki: &Path, repo: &Path, report: &str, block: &str, run: &str) -> Re
     Ok(done)
 }
 
-/// Removes the stale entries whose commit is in the HEAD of the repository `repo` is in, and
-/// returns how many. A stale entry from a commit HEAD does not contain, such as an unmerged
-/// branch, is kept: its code may still arrive.
-pub fn prune(wiki: &Path, repo: &Path) -> Result<usize, String> {
+/// Cleans the store: drops the weak fragments that stand next to others, merges the entries that
+/// share path and snippet (the newest wins), and removes the stale entries whose commit is in the
+/// HEAD of the repository `repo` is in. A stale entry from a commit HEAD does not contain, such
+/// as an unmerged branch, is kept: its code may still arrive.
+pub fn prune(wiki: &Path, repo: &Path) -> Result<PruneReport, String> {
     let entries = read(wiki)?;
     let (root, head) = root_and_head(repo)?;
-    let before = entries.len();
+    let (mut rewritten, mut merged) = (false, 0);
+    // Where each location is in `unique`.
+    let mut places: HashMap<(String, String), usize> = HashMap::new();
+    let mut unique: Vec<Entry> = Vec::with_capacity(entries.len());
+    // Cleaned before the check, so that a vanished weak fragment does not make an entry stale.
+    for mut entry in entries {
+        let mut fragments: Vec<&str> = entry.snippet.split('\n').collect();
+        drop_weak(&mut fragments);
+        let snippet = fragments.join("\n");
+        if snippet != entry.snippet {
+            entry.snippet = snippet;
+            rewritten = true;
+        }
+        match places.entry((entry.path.clone(), entry.snippet.clone())) {
+            std::collections::hash_map::Entry::Occupied(at) => {
+                let slot = &mut unique[*at.get()];
+                if entry.added >= slot.added {
+                    *slot = entry;
+                }
+                merged += 1;
+            }
+            std::collections::hash_map::Entry::Vacant(free) => {
+                free.insert(unique.len());
+                unique.push(entry);
+            }
+        }
+    }
+    let before = unique.len();
     let mut kept = Vec::with_capacity(before);
-    for entry in entries {
+    for entry in unique {
         let remove = check(&root, &entry) == Status::Stale
             && !entry.commit.is_empty()
             && !entry.commit.starts_with('-')
@@ -471,10 +537,10 @@ pub fn prune(wiki: &Path, repo: &Path) -> Result<usize, String> {
         }
     }
     let removed = before - kept.len();
-    if removed > 0 {
+    if rewritten || merged > 0 || removed > 0 {
         write(wiki, &kept)?;
     }
-    Ok(removed)
+    Ok(PruneReport { removed, merged })
 }
 
 /// How many entries a query shows unless told otherwise.
@@ -671,7 +737,6 @@ mod tests {
                 "let mut c = Counts { lines: 0, words: 0, bytes: data.len() };",
                 "for &b in data {",
                 r"if b == b'\n' {",
-                r"\n",
                 "if b.is_ascii_whitespace() {",
             ]
         );
@@ -816,9 +881,73 @@ mod tests {
         let mut entries = kept.clone();
         entries.push(with("fn gone()", &base));
         write(&wiki, &entries).unwrap();
-        assert_eq!(prune(&wiki, &repo).unwrap(), 1);
+        assert_eq!(prune(&wiki, &repo).unwrap(), PruneReport { removed: 1, merged: 0 });
         assert_eq!(read(&wiki).unwrap(), kept);
-        assert_eq!(prune(&wiki, &repo).unwrap(), 0);
+        assert_eq!(prune(&wiki, &repo).unwrap(), PruneReport { removed: 0, merged: 0 });
+    }
+
+    #[test]
+    fn prune_drops_weak_fragments_and_merges() {
+        let (repo, wiki) = (folder("merge-repo"), folder("merge-wiki"));
+        run_git(&repo, &["init", "-q"]);
+        let head = commit(&repo, "a.rs", "fn a() {}\n");
+        let older = claimed("a.rs", 1, "prune\nfn a()", "older");
+        let newer = Entry { added: 9, commit: head, ..claimed("a.rs", 1, "fn a()\nErr", "newer") };
+        write(&wiki, &[older.clone(), newer.clone()]).unwrap();
+        assert_eq!(prune(&wiki, &repo).unwrap(), PruneReport { removed: 0, merged: 1 });
+        assert_eq!(read(&wiki).unwrap(), [Entry { snippet: "fn a()".into(), ..newer }]);
+
+        // A rewrite alone is saved too.
+        write(&wiki, std::slice::from_ref(&older)).unwrap();
+        assert_eq!(prune(&wiki, &repo).unwrap(), PruneReport { removed: 0, merged: 0 });
+        assert_eq!(read(&wiki).unwrap(), [Entry { snippet: "fn a()".into(), ..older }]);
+    }
+
+    #[test]
+    fn one_word_fragments_are_dropped() {
+        const PRUNE: &str = "pub fn prune(wiki: &Path, repo: &Path) -> Result<usize, String> {";
+        const MERGE_BASE: &str = r#"&& git(&root, &["merge-base", "--is-ancestor", &entry.commit, &head])?.status.success()"#;
+        const ROOT: &str = r#"let root = PathBuf::from(git_line(dir, &["rev-parse", "--show-toplevel"])?);"#;
+        const READ: &str = "let entries = read(wiki)?;";
+        const HEAD: &str = "let (root, head) = root_and_head(repo)?;";
+        let bullets: [&[&str]; 4] = [
+            &["prune", PRUNE, MERGE_BASE],
+            &["prune", ROOT],
+            &["prune", "Err", READ, HEAD],
+            &["prune", "String", PRUNE, HEAD],
+        ];
+        let snippet = |fragments: &[&str]| {
+            let block: String = fragments.iter().map(|f| format!("  `{f}`\n")).collect();
+            parse(&format!("- `crates/core/src/wiki.rs:459`: prunes\n{block}"))[0].snippet.clone()
+        };
+        let expected = [vec![PRUNE, MERGE_BASE], vec![ROOT], vec![READ, HEAD], vec![PRUNE, HEAD]];
+        for (fragments, expected) in bullets.into_iter().zip(expected) {
+            assert_eq!(snippet(fragments), expected.join("\n"));
+        }
+        assert_eq!(snippet(&["prune", READ, "Err"]), snippet(&["wiki::add", READ, "String"]));
+    }
+
+    #[test]
+    fn a_bullet_with_only_weak_fragments_needs_whole_words() {
+        let cited = &parse("- `a.rs:1`: `prune` removes entries")[0];
+        assert_eq!(cited.snippet, "prune");
+        let repo = folder("whole-word");
+        let status = |code: &str, snippet: &str| {
+            fs::write(repo.join("a.rs"), code).unwrap();
+            check(&repo, &entry("a.rs", 1, snippet))
+        };
+        assert_eq!(status("fn pruned() {}\n", &cited.snippet), Status::Stale);
+        assert_eq!(status("fn re_prune() {}\n", &cited.snippet), Status::Stale);
+        assert_eq!(status("pruned\nprune();\n", &cited.snippet), Status::Valid { line: 2 });
+        assert_eq!(status("prune();\nErrors\n", "prune\nErr"), Status::Stale);
+    }
+
+    #[test]
+    fn the_line_is_the_longest_fragments() {
+        let repo = folder("longest");
+        fs::write(repo.join("a.rs"), "fn a()\n\nlet longer = 1;\n").unwrap();
+        let e = entry("a.rs", 1, "fn a()\nlet longer = 1;");
+        assert_eq!(check(&repo, &e), Status::Valid { line: 3 });
     }
 
     /// A repository with `files`, and a wiki folder holding `entries`.
@@ -899,7 +1028,7 @@ mod tests {
         );
         assert_eq!(
             ask(&wiki, &repo, &["rs"], &[], QUERY_LIMIT),
-            "## a.rs\nL1: a and a tick.\n  `fn a()`\n  ``let t = '`';``\n  `` ` ``\nL3: S exists.\n  `struct S;`\n\n## b.rs\nL3: b is here.\n  `fn b()`"
+            "## a.rs\nL2: a and a tick.\n  `fn a()`\n  ``let t = '`';``\n  `` ` ``\nL3: S exists.\n  `struct S;`\n\n## b.rs\nL3: b is here.\n  `fn b()`"
         );
     }
 

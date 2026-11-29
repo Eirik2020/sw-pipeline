@@ -26,7 +26,8 @@ const USAGE: &str = "usage:
   issue2pr analyze [--json] [--stdout]         analyse every run folder: writes <run>/analysis.json
                                                and runs/analysis.md (also done after each run)
   issue2pr wiki add                            keep the cited facts of a report on stdin in the wiki
-  issue2pr wiki prune                          remove stale wiki entries whose commit is in HEAD
+  issue2pr wiki prune                          remove stale wiki entries whose commit is in HEAD,
+                                               drop weak (one-word) fragments, merge duplicates
   issue2pr wiki query [TERM...] [--path PREFIX]... [--limit N]
                                                show the valid wiki entries that match, or an index
 A pipeline is called like a function: each start block is an input, given by position or as
@@ -306,8 +307,8 @@ fn wiki_cmd(args: &[String]) {
         }
         ["prune"] => match folder {
             Some(folder) => {
-                let removed = wiki::prune(&folder, &repo()).unwrap_or_else(|e| die(&e));
-                println!("removed {removed} stale wiki entries");
+                let done = wiki::prune(&folder, &repo()).unwrap_or_else(|e| die(&e));
+                println!("removed {} stale wiki entries, merged {}", done.removed, done.merged);
             }
             None => println!("wiki is off (ISSUE2PR_WIKI), nothing removed"),
         },
