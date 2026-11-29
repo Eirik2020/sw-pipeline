@@ -688,7 +688,9 @@ fn run_step(cfg: &Cfg, b: &Block, inputs: &[(String, String)]) -> Result<String,
 
 /// A step that sends its one context input on unchanged.
 fn passes_through(b: &Block) -> bool {
-    b.kind == Kind::Step && b.command == ["issue2pr", "wiki", "add"] && context_inputs(b).count() == 1
+    b.kind == Kind::Step
+        && (b.command == ["issue2pr", "wiki", "add"] || b.command == ["issue2pr", "adr", "gate"])
+        && context_inputs(b).count() == 1
 }
 
 /// The block and port whose text reaches `block.port`, followed back through pass-through

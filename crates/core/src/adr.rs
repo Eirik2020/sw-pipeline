@@ -143,6 +143,10 @@ fn parse_title(line: &str) -> Option<(Option<String>, Option<u32>, String, Strin
 
 /// Reads an ADR or a draft. Every error starts with `line N: `.
 pub fn parse(text: &str) -> Result<Adr, String> {
+    // The owner reads the text on a terminal to approve it: nothing may hide part of it.
+    if let Some((i, _)) = text.lines().enumerate().find(|(_, l)| l.chars().any(|c| c.is_control() && c != '\t')) {
+        return Err(format!("line {}: contains a control character", i + 1));
+    }
     let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
     let (id, draft, title, date) = lines.first().and_then(|l| parse_title(l)).ok_or(
         "line 1: missing title `# ADR-NNN: Title (YYYY-MM-DD)` or `# ADR-draft-N: Title (YYYY-MM-DD)`",
@@ -651,7 +655,11 @@ pub struct QueryReport {
 /// Whether one of the two paths is a prefix of the other.
 fn overlap(a: &str, b: &str) -> bool {
     let [a, b] = [a, b].map(|p| p.strip_prefix("./").unwrap_or(p));
-    !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a))
+    // `src/uart` covers `src/uart/x.rs` but not `src/uart2.rs`.
+    let covers = |dir: &str, path: &str| {
+        path.starts_with(dir) && (dir.ends_with('/') || path.len() == dir.len() || path[dir.len()..].starts_with('/'))
+    };
+    !a.is_empty() && !b.is_empty() && (covers(a, b) || covers(b, a))
 }
 
 /// Whether one of the lowercased `terms` is in the ADR, or one of `paths` overlaps its paths.
@@ -694,9 +702,11 @@ pub fn query(wiki: &Path, q: &Query, run: Option<&str>, block: Option<&str>) -> 
     let dir = wiki.join(DIR);
     // A query by hand must not create the folder.
     let warning = if dir.is_dir() {
+        // Only ADRs shown in full count as seen; an index line is only a title.
         let ids: Vec<&str> = found.iter().map(|s| s.id.as_str()).collect();
+        let (full, listed) = if index { (vec![], ids) } else { (ids, vec![]) };
         let record = json!({"time": telemetry::now_ms(), "run": run, "block": block,
-            "terms": q.terms, "paths": q.paths, "archive": q.archive, "ids": ids});
+            "terms": q.terms, "paths": q.paths, "archive": q.archive, "ids": full, "listed": listed});
         telemetry::append_line(&dir.join(QUERIES), &record).err()
     } else {
         None
@@ -777,6 +787,19 @@ mod tests {
 
     fn rows(wiki: &Path) -> Vec<String> {
         fs::read_to_string(wiki.join("adr/approvals.tsv")).unwrap_or_default().lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn paths_overlap_by_component() {
+        assert!(overlap("src/uart", "src/uart/tx.rs"));
+        assert!(overlap("src/uart/", "src/uart/tx.rs"));
+        assert!(overlap("src/uart/tx.rs", "src/uart"));
+        assert!(!overlap("src/uart", "src/uart2.rs"));
+    }
+
+    #[test]
+    fn control_characters_are_refused() {
+        assert!(parse("# ADR-001: T (2026-11-29)\n\x1b[8mhidden").unwrap_err().contains("control character"));
     }
 
     #[test]
@@ -963,9 +986,10 @@ mod tests {
         let timer = ask(&wiki, &["CLOCK"], &[], false);
         assert!(timer.starts_with("# ADR-002: Timer") && !timer.contains("ADR-003"));
         assert!(ask(&wiki, &["one owner"], &[], false).contains("ADR-003"));
-        // A path matches when either one is a prefix of the other.
+        // A path matches when either one covers the other, by whole path components.
         assert!(ask(&wiki, &[], &["./src/buf/ring.rs"], false).starts_with("# ADR-003"));
-        assert!(ask(&wiki, &[], &["src/tim"], false).starts_with("# ADR-002"));
+        assert!(ask(&wiki, &[], &["src/timer.rs"], false).starts_with("# ADR-002"));
+        assert_eq!(ask(&wiki, &[], &["src/tim"], false), "No ADRs.");
         assert_eq!(ask(&wiki, &["serial"], &["src/uart/"], false), "No ADRs.");
         assert!(ask(&wiki, &["serial"], &[], true).starts_with("[archived: rejected]\n# ADR-001"));
 
@@ -974,7 +998,7 @@ mod tests {
         assert!(last.as_object_mut().unwrap().remove("time").unwrap().as_u64().unwrap() > 0);
         assert_eq!(
             last,
-            json!({"run": "run-1", "block": "architect", "terms": ["serial"], "paths": [], "archive": true, "ids": ["ADR-001"]})
+            json!({"run": "run-1", "block": "architect", "terms": ["serial"], "paths": [], "archive": true, "ids": ["ADR-001"], "listed": []})
         );
         assert_eq!(check(&wiki, DEFAULT_BYTES).unwrap(), Vec::<String>::new());
     }
