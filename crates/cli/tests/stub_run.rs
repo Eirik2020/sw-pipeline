@@ -114,3 +114,12 @@ fn oversized_role_fails_before_any_agent_runs() {
     assert!(r.stderr.contains("exceeds the role budget 10"), "{}", r.stderr);
     assert!(r.log.is_empty(), "an agent ran: {}", r.log);
 }
+
+#[test]
+fn a_hung_agent_is_stopped_and_fails_the_run() {
+    let started = std::time::Instant::now();
+    let r = run("hang", &[("STUB_HANG", "1"), ("ISSUE2PR_AGENT_TIMEOUT", "1")]);
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("ERROR: [research] claude did not finish within 1s and was stopped"), "{}", r.stderr);
+    assert!(started.elapsed().as_secs() < 20, "the run waited for the hung agent");
+}

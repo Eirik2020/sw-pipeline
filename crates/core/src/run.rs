@@ -1,13 +1,14 @@
 use crate::function;
+use crate::process;
 use crate::signature;
 use crate::subsystem;
 use crate::model::{Block, Dir, Kind, Pipeline, PortType};
 use crate::validate::{order, validate};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 const COMPACT_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
 const MAX_FEEDBACK: usize = 2;
@@ -27,6 +28,10 @@ pub struct Cfg {
     pub base: PathBuf,
     /// Where compiled function blocks are kept between runs.
     pub cache: PathBuf,
+    /// How long one agent call (`claude -p`) may take before it is stopped and the run fails.
+    pub agent_timeout: Duration,
+    /// How long one step command or function block may take.
+    pub step_timeout: Duration,
     /// The pipeline's inputs by name (start block id). They fill `{name}` placeholders.
     pub inputs: HashMap<String, String>,
 }
@@ -81,23 +86,8 @@ fn agent(
     if let Some(session) = resume {
         cmd.args(["--resume", session]);
     }
-    let mut child = cmd
-        .arg("--allowedTools")
-        .args(tools)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("[{name}] failed to start claude: {e}"))?;
-    child
-        .stdin
-        .take()
-        .expect("stdin is piped")
-        .write_all(input.as_bytes())
-        .map_err(|e| format!("[{name}] stdin: {e}"))?;
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("[{name}] wait: {e}"))?;
+    cmd.arg("--allowedTools").args(tools);
+    let out = process::run(&mut cmd, Some(input.as_bytes()), cfg.agent_timeout, true, &format!("[{name}] claude"))?;
     let raw = String::from_utf8_lossy(&out.stdout).into_owned();
     fs::write(cfg.out.join(format!("{name}.json")), &raw).ok();
     if !out.status.success() {
@@ -284,6 +274,7 @@ fn run_graph(cfg: &Cfg, p: &Pipeline) -> Result<Vec<(String, String)>, String> {
                     work: &cfg.out.join(format!("{}-io", b.id)),
                     cwd: &cfg.repo,
                     vars: &vars,
+                    timeout: cfg.step_timeout,
                 };
                 function::run(&env, &function::path(&cfg.base, b), &named_inputs(&values))
             }
@@ -343,11 +334,9 @@ fn input_vars(cfg: &Cfg) -> Vec<(String, String)> {
 fn run_step(cfg: &Cfg, b: &Block) -> Result<String, String> {
     let argv: Vec<String> = b.command.iter().map(|a| cfg.fill(a)).collect();
     log(&format!("[{}] running {}", b.id, argv.join(" ")));
-    let out = Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(&cfg.repo)
-        .output()
-        .map_err(|e| format!("cannot start {}: {e}", argv[0]))?;
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]).current_dir(&cfg.repo);
+    let out = process::run(&mut cmd, None, cfg.step_timeout, false, &argv[0])?;
     if !out.status.success() {
         return Err(format!(
             "{} exited with {}: {}",

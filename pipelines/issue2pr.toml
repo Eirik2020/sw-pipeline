@@ -107,7 +107,7 @@ ports = [{ name = "requests", dir = "in", type = "transaction" }]
 [[block]]
 id = "github-pr"
 kind = "service"
-tools = ["Bash(gh pr create:*)"]
+tools = ["Bash(gh pr create:*)", "Bash(gh pr view:*)"]
 x = 1400
 y = -160
 ports = [{ name = "requests", dir = "in", type = "transaction" }]

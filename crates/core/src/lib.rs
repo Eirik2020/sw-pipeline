@@ -5,11 +5,13 @@ pub mod chart;
 pub mod function;
 pub mod model;
 pub mod package;
+pub mod process;
 pub mod python;
 pub mod run;
 pub mod signature;
 pub mod subsystem;
 pub mod validate;
+pub mod workspace;
 
 pub use model::{Block, Dir, Kind, Line, Pipeline, Port, PortType};
 pub use validate::validate;

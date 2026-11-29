@@ -1,4 +1,5 @@
 use pipeline::run::{run, Cfg};
+use pipeline::workspace::{self, Workspace};
 use pipeline::{chart, signature, subsystem, validate, Pipeline};
 use std::collections::HashMap;
 use std::env;
@@ -15,7 +16,9 @@ A pipeline is called like a function: each start block is an input, given by pos
 --NAME VALUE (or --NAME=VALUE), and each pass block is an output.
 options:
   --pipeline <file>   pipeline file (default: ISSUE2PR_PIPELINE or pipelines/issue2pr.toml)
-  --repo <dir>        folder the blocks run in (default: the current folder)
+  --repo <dir>        repository to work on (default: the current folder). Each run works in a
+                      fresh git worktree of it, at the newest commit of origin's default branch
+  --in-place          work in the --repo folder itself instead of a worktree
   --json              print the outputs as a JSON object";
 
 fn die(msg: &str) -> ! {
@@ -68,11 +71,19 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let out = env::var("ISSUE2PR_OUT")
+    let root = env::var("ISSUE2PR_OUT")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| Path::new(&home).join(".issue2pr"))
-        .join(format!("{repo_name}-{stem}-{stamp}"));
-    fs::create_dir_all(&out).unwrap_or_else(|e| die(&format!("out dir: {e}")));
+        .unwrap_or_else(|_| Path::new(&home).join(".issue2pr"));
+    fs::create_dir_all(&root).unwrap_or_else(|e| die(&format!("out dir: {e}")));
+    // A new folder for every run: two runs never share or overwrite artifacts.
+    let out = (1..)
+        .map(|n| root.join(if n == 1 { format!("{repo_name}-{stem}-{stamp}") } else { format!("{repo_name}-{stem}-{stamp}-{n}") }))
+        .find(|dir| match fs::create_dir(dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => die(&format!("out dir {}: {e}", dir.display())),
+        })
+        .expect("an unused folder name");
     let cache = out.join("../functions");
     Cfg {
         model: env_or("ISSUE2PR_MODEL", "sonnet".to_string()),
@@ -88,6 +99,8 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
             .unwrap_or_else(|_| repo_root().join("skills")),
         base: base_of(pipeline),
         cache,
+        agent_timeout: std::time::Duration::from_secs(env_or("ISSUE2PR_AGENT_TIMEOUT", 1800)),
+        step_timeout: std::time::Duration::from_secs(env_or("ISSUE2PR_STEP_TIMEOUT", 300)),
         inputs,
     }
 }
@@ -101,11 +114,12 @@ struct Call {
     named: Vec<(String, String)>,
     repo: String,
     json: bool,
+    in_place: bool,
 }
 
 /// Reads `run`'s arguments: values by position, `--name value` or `--name=value`, and the options.
 fn parse_run(args: &[String]) -> Call {
-    let mut call = Call { positional: vec![], named: vec![], repo: ".".into(), json: false };
+    let mut call = Call { positional: vec![], named: vec![], repo: ".".into(), json: false, in_place: false };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let Some(flag) = a.strip_prefix("--") else {
@@ -118,6 +132,10 @@ fn parse_run(args: &[String]) -> Call {
         };
         if name == "json" && inline.is_none() {
             call.json = true;
+            continue;
+        }
+        if name == "in-place" && inline.is_none() {
+            call.in_place = true;
             continue;
         }
         let value = inline
@@ -179,7 +197,14 @@ fn main() {
             let inputs = signature::bind(&p, &call.positional, &call.named).unwrap_or_else(|e| {
                 die(&format!("{e}\n  {}", signature::describe(&stem_of(&pipeline_path), &p)))
             });
-            let cfg = cfg(inputs, &call.repo, &pipeline_path);
+            let mut cfg = cfg(inputs, &call.repo, &pipeline_path);
+            let ws = if call.in_place {
+                Workspace::InPlace { path: cfg.repo.clone(), why: "--in-place was given".into() }
+            } else {
+                workspace::prepare(&cfg.repo, &cfg.out.join("worktree")).unwrap_or_else(|e| die(&e))
+            };
+            eprintln!("issue2pr: {}", ws.describe());
+            cfg.repo = ws.path().to_path_buf();
             let mut shown: Vec<String> = cfg.inputs.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
             shown.sort();
             eprintln!(
@@ -194,10 +219,18 @@ fn main() {
             );
             match run(&cfg, &p) {
                 Ok(outputs) => {
+                    if let Err(e) = ws.remove() {
+                        eprintln!("issue2pr: could not remove the worktree: {e}");
+                    }
                     eprintln!("issue2pr: PASS");
                     print_outputs(&outputs, call.json);
                 }
-                Err(msg) => die(&format!("FAIL at {msg}")),
+                Err(msg) => {
+                    if let Workspace::Worktree { path, .. } = &ws {
+                        eprintln!("issue2pr: the worktree is kept for a look at {}", path.display());
+                    }
+                    die(&format!("FAIL at {msg}"))
+                }
             }
         }
         _ => die(USAGE),
