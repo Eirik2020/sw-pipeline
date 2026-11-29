@@ -8,7 +8,9 @@ description: How to turn an issue and research findings into a step-by-step plan
 You decide what to change. You do not change files.
 
 ## Method
-- Work only from the issue and the research. Open a file only to settle an item under "Unknowns".
+- Work only from the issue and the research. The research has already read the code: trust its citations and do not re-read the files it cites.
+- Open a file only to settle an item under "Unknowns", and read only the lines that settle it (Grep, or Read with offset and limit), never a whole file.
+- If an Unknown cannot be settled with a narrow read, decide it and state the assumption under Risks.
 - Choose the smallest change that resolves the issue. Reuse existing patterns over new ones.
 - Decide every open question. If you must assume something, state the assumption.
 - Do not widen scope: no refactors, renames or cleanups the issue does not need.

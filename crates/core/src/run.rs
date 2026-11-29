@@ -19,7 +19,9 @@ const MAX_FEEDBACK: usize = 2;
 pub struct Cfg {
     pub model: String,
     pub window: usize,
-    pub budget: usize,
+    /// The most of the window that may be filled at the start of a task (ratio × window).
+    /// An agent's input budget is this minus Claude's overhead for its tools and its job section.
+    pub start_limit: usize,
     pub role_budget: usize,
     pub job_budget: usize,
     pub compact_tries: usize,
@@ -37,7 +39,8 @@ pub struct Cfg {
     /// The pipeline's inputs by name (start block id). They fill `{name}` placeholders.
     pub inputs: HashMap<String, String>,
     /// Tokens assumed for Claude's own system prompt and tools, for the context estimate.
-    pub overhead: usize,
+    /// Claude's own share of the context at the start of a call, by tool set.
+    pub overhead: crate::overhead::Overhead,
     /// Records the run's events.
     pub tel: Telemetry,
     /// The top-level artifact folder. `out` is below it inside a subsystem.
@@ -61,6 +64,15 @@ impl Cfg {
 
     fn skill_path(&self, skill: &str) -> PathBuf {
         self.skills.join(skill).join("SKILL.md")
+    }
+
+    /// What is left for an agent's input context: the start limit minus Claude's overhead for
+    /// these tools and the agent's job section.
+    fn input_budget(&self, tools: &[String], job: usize) -> Result<usize, String> {
+        let (overhead, _) = self.overhead.for_tools(tools);
+        self.start_limit.checked_sub(overhead + job).filter(|&b| b > 0).ok_or_else(|| {
+            format!("ERROR: Claude's overhead (~{overhead}) and the job section (~{job}) fill the start limit {}", self.start_limit)
+        })
     }
 
     fn pct(&self, tokens: usize) -> f64 {
@@ -128,8 +140,15 @@ fn agent(
     fs::write(cfg.file(&format!("{name}.prompt.md")), prompt).ok();
     fs::write(cfg.file(&format!("{name}.stdin.md")), input).ok();
     let system_text = system.and_then(|s| fs::read_to_string(s).ok()).unwrap_or_default();
-    let estimate = cfg.overhead + est_tokens(&system_text) + est_tokens(prompt) + est_tokens(input);
+    let (overhead, overhead_source) = cfg.overhead.for_tools(tools);
+    let estimate = overhead + est_tokens(&system_text) + est_tokens(prompt) + est_tokens(input);
     let mut cmd = Command::new("claude");
+    // Claude Code's scratch files (under $TMPDIR/claude-<uid>/) stay in the run folder.
+    let tmp = cfg.root.join("tmp");
+    fs::create_dir_all(&tmp).ok();
+    cmd.env("TMPDIR", &tmp);
+    // And its caches (~/.cache/claude-cli-nodejs/<cwd>, with MCP logs) too.
+    cmd.env("XDG_CACHE_HOME", cfg.root.join("cache"));
     cmd.current_dir(&cfg.repo).args([
         "-p",
         prompt,
@@ -160,7 +179,8 @@ fn agent(
         "resumed": resume.is_some(),
         "tools_allowed": tools,
         "est": {
-            "overhead": cfg.overhead,
+            "overhead": overhead,
+            "overhead_source": overhead_source.to_string(),
             "system": est_tokens(&system_text),
             "prompt": est_tokens(prompt),
             "input": est_tokens(input),
@@ -316,13 +336,15 @@ pub fn precheck(cfg: &Cfg, p: &Pipeline) -> Result<(), String> {
     for b in p.blocks.iter().filter(|b| b.kind == Kind::Agent) {
         let (system, prompt) = job_section(cfg, b)?;
         let job = est_tokens(&system) + est_tokens(&prompt);
+        let tools = p.tools_of(b);
+        let (overhead, source) = cfg.overhead.for_tools(&tools);
+        let input = cfg.input_budget(&tools, job)?;
         log(&format!(
-            "{}: job section ~{job} tokens ({:.2}%), input budget {} ({:.2}%), tools: {}",
+            "{}: Claude ~{overhead} tokens ({source}), job section ~{job} ({:.2}%), input budget {input} ({:.2}%), tools: {}",
             b.id,
             cfg.pct(job),
-            cfg.budget - job,
-            cfg.pct(cfg.budget - job),
-            p.tools_of(b).join(", ")
+            cfg.pct(input),
+            tools.join(", ")
         ));
     }
     Ok(())
@@ -347,11 +369,11 @@ fn system_path(cfg: &Cfg, b: &Block) -> PathBuf {
 /// feedback rounds before this attempt. The input before compaction is kept as
 /// `<block>.input.raw.md` (`.round<N>` after feedback), and each compaction's result as the
 /// `out.md` of its call.
-fn build_context(cfg: &Cfg, b: &Block, input: String, round: usize) -> Result<Result<Context, Overflow>, String> {
+fn build_context(cfg: &Cfg, b: &Block, tools: &[String], input: String, round: usize) -> Result<Result<Context, Overflow>, String> {
     let (system_text, prompt) = job_section(cfg, b)?;
     let system = system_path(cfg, b);
     fs::write(&system, &system_text).map_err(|e| format!("system file: {e}"))?;
-    let budget = cfg.budget - (est_tokens(&system_text) + est_tokens(&prompt));
+    let budget = cfg.input_budget(tools, est_tokens(&system_text) + est_tokens(&prompt))?;
     let tag = if round == 0 { String::new() } else { format!(".round{round}") };
     fs::write(cfg.file(&format!("{}.input{tag}.raw.md", b.id)), &input).ok();
     let mut input = input;
@@ -606,7 +628,7 @@ fn run_agent(
             .iter()
             .map(|(k, from, v)| json!({ "port": k, "from": from, "tokens": est_tokens(v) }))
             .collect();
-        let over = match build_context(cfg, b, input, round)? {
+        let over = match build_context(cfg, b, &p.tools_of(b), input, round)? {
             Ok(ctx) => {
                 cfg.emit(
                     "context",
@@ -697,7 +719,7 @@ fn run_agent(
             est_tokens(&system_text),
             est_tokens(&ctx.prompt),
             est_tokens(&ctx.input),
-            cfg.overhead,
+            cfg.overhead.for_tools(&p.tools_of(b)).0,
             ctx.prompt,
             ctx.input
         ),

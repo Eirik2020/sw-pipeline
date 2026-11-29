@@ -147,6 +147,7 @@ fn cli(dir: &Path, args: &[&str]) -> (i32, String, String) {
         .arg(dir.join("flow/outer.toml"))
         .args(args)
         .env("ISSUE2PR_OUT", dir.join("out"))
+        .env("SW_FACTORY", dir.join("no-factory"))
         .output()
         .unwrap();
     (

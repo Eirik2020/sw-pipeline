@@ -67,6 +67,7 @@ fn cli(dir: &std::path::Path, args: &[&str]) -> (i32, String, String) {
         .arg(dir.join("hello.toml"))
         .args(args)
         .env("ISSUE2PR_OUT", dir.join("out"))
+        .env("SW_FACTORY", dir.join("no-factory"))
         .current_dir(dir)
         .output()
         .unwrap();

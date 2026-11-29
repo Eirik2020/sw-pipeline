@@ -105,6 +105,7 @@ fn cli(dir: &Path, args: &[&str]) -> Res {
         .arg(dir.join("flow/p.toml"))
         .args(args)
         .env("ISSUE2PR_OUT", dir.join("out"))
+        .env("SW_FACTORY", dir.join("no-factory"))
         .output()
         .unwrap();
     Res {

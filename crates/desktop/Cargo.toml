@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 sw-server = { path = "../server" }
+pipeline = { path = "../core" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 wry = "0.58"
 tao = "0.38"

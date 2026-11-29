@@ -115,7 +115,7 @@ A rerun of the same issue replaces the earlier attempt: the implementer resets b
 
 A hung agent or command is stopped after its timeout (see Settings), with everything it started, and the run fails with an ERROR.
 
-Inputs can be given by position (`issue2pr run 123`) or by name (`--issue 123` or `--issue=123`). `--repo DIR` sets the folder the blocks run in (default: the current folder). One output prints as it is, several print under `## name` headings, and `--json` prints them as one JSON object. Artifacts go to `~/.issue2pr/<repo>-<pipeline>-<time>/` (or under `ISSUE2PR_OUT`). See Telemetry for what a run records.
+Inputs can be given by position (`issue2pr run 123`) or by name (`--issue 123` or `--issue=123`). `--repo DIR` sets the folder the blocks run in (default: the current folder). One output prints as it is, several print under `## name` headings, and `--json` prints them as one JSON object. Artifacts go to `<runs>/<repo>-<pipeline>-<time>/`, where `<runs>` is `ISSUE2PR_OUT`, else the factory's `runs/`, else `~/.issue2pr`. See Telemetry for what a run records.
 
 Validate the pipeline, or print it as a Mermaid flowchart:
 ```
@@ -176,7 +176,7 @@ The implementer ends with a report: a `Status: done | partial | blocked` line an
 
 After the run, the outcome is measured in the result before the worktree is removed: commits and diff since the base commit, the changed files, and for a Cargo project the `cargo test` pass and fail counts (`ISSUE2PR_OUTCOME_TESTS=0` turns that off). A PR URL in the outputs becomes `pr_url`.
 
-Each run also appends one line to `~/.issue2pr/runs.jsonl` (under `ISSUE2PR_OUT`). Two commands read it:
+Each run also appends one line to `<runs>/runs.jsonl`. Two commands read it:
 
 ```
 ./target/release/issue2pr report
@@ -201,6 +201,25 @@ Browser smoke test (start `sw-server` with the stubs on `PATH` and a scratch cop
 cd web && SMOKE_URL=http://127.0.0.1:8787 node smoke.cjs
 ```
 
+## Factory folder
+
+The tool keeps what it works with and produces in a separate folder, the factory:
+
+```
+sw-factory/
+  settings.toml   default values for the ISSUE2PR_* and SW_PIPELINE_* variables below
+  pipelines/      pipeline files; pipelines/issue2pr.toml is the default pipeline
+  library/        saved blocks
+  runs/           one folder per run, and runs.jsonl
+  cache/          compiled function blocks
+  editor/         the desktop editor's web view data
+  repos/          a good place for clones of target repositories
+```
+
+Everything a run leaves goes in its run folder: the git worktree, the agents' scratch files and Claude Code's caches (`tmp/` and `cache/`, as each agent gets `TMPDIR` and `XDG_CACHE_HOME` there), and, moved there when the run ends, Claude Code's own transcript, file-history and session-env files for the run's sessions (`claude/`). `issue2pr tidy` does the same for runs made before this. Claude Code's login and settings stay in `~/.claude`.
+
+The factory is `SW_FACTORY`, or else a folder named `sw-factory` next to this checkout. Without one, the tool uses its own `pipelines/` and `library/` and `~/.issue2pr`. In `settings.toml`, each line is a variable, like `ISSUE2PR_MODEL = "sonnet"`; a variable set in the environment wins over the file.
+
 ## Settings
 
 | Variable | Default | Meaning |
@@ -209,12 +228,12 @@ cd web && SMOKE_URL=http://127.0.0.1:8787 node smoke.cjs
 | `ISSUE2PR_MODEL` | `sonnet` | Model for every agent |
 | `ISSUE2PR_WINDOW` | 1000000 | Context window in tokens |
 | `ISSUE2PR_RATIO` | 0.4 | Maximum share of the window occupied at the start of a task |
-| `ISSUE2PR_OVERHEAD` | 15000 | Claude's system prompt and tools. Measured on sonnet with `--tools`: about 6.5k for a read-only agent and 11k with Bash, Edit and Write. `est_vs_real` in the telemetry shows how far off it is |
+| `ISSUE2PR_OVERHEAD` | measured | Claude's own system prompt and tools, in tokens. Unset, it is learned per tool set from the last 20 runs under `ISSUE2PR_OUT` (median of real first-request context minus the estimated pipeline text, plus 10%), with defaults of 7000 for read-only agents and 11000 for agents with Edit, Write or Bash until a tool set has been measured. Set, it is one number for every agent. Each `agent_call` event records the value used and where it came from (`est.overhead`, `est.overhead_source`) |
 | `ISSUE2PR_ROLE_BUDGET` | 150 | Maximum tokens for a job role |
 | `ISSUE2PR_JOB_BUDGET` | 20000 | Maximum tokens for role plus skills |
 | `ISSUE2PR_COMPACT_TRIES` | 2 | Compaction attempts before feedback |
 | `ISSUE2PR_SKILLS` | `./skills` | Skill folder |
-| `ISSUE2PR_OUT` | `~/.issue2pr` | Where run artifacts go |
+| `ISSUE2PR_OUT` | factory `runs/`, else `~/.issue2pr` | Where run artifacts go |
 | `ISSUE2PR_AGENT_TIMEOUT` | 1800 | Seconds one agent call may take before it is stopped and the run fails |
 | `ISSUE2PR_STEP_TIMEOUT` | 300 | Seconds one step command or function block may take |
 | `ISSUE2PR_OUTCOME_TESTS` | 1 | Run `cargo test` in the result of a Cargo project after the run (0 turns it off) |

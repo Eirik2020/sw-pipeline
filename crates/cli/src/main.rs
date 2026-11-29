@@ -1,5 +1,8 @@
 mod report;
 
+use pipeline::claude_files;
+use pipeline::factory::Factory;
+use pipeline::overhead::Overhead;
 use pipeline::run::{run, Cfg};
 use pipeline::telemetry::{self, now_ms, Telemetry};
 use serde_json::json;
@@ -15,13 +18,15 @@ const USAGE: &str = "usage:
   issue2pr run [VALUE...] [--INPUT VALUE...]   run the pipeline (headless) with its inputs
   issue2pr signature                           print the pipeline's inputs and outputs
   issue2pr graph                               print the pipeline as a Mermaid flowchart
+  issue2pr tidy                                move Claude Code's files of earlier runs into their run folders
   issue2pr validate                            check the pipeline file
   issue2pr report [--last N] [--json]          table of recorded runs (default: last 20)
   issue2pr harvest [--all]                     fetch the state of each run's PR with gh
 A pipeline is called like a function: each start block is an input, given by position or as
 --NAME VALUE (or --NAME=VALUE), and each pass block is an output.
 options:
-  --pipeline <file>   pipeline file (default: ISSUE2PR_PIPELINE or pipelines/issue2pr.toml)
+  --pipeline <file>   pipeline file (default: ISSUE2PR_PIPELINE, else pipelines/issue2pr.toml in the
+                      factory (SW_FACTORY, or sw-factory next to this checkout), else the shipped one)
   --repo <dir>        repository to work on (default: the current folder). Each run works in a
                       fresh git worktree of it, at the newest commit of origin's default branch
   --in-place          work in the --repo folder itself instead of a worktree
@@ -32,10 +37,34 @@ fn die(msg: &str) -> ! {
     exit(1)
 }
 
+/// Where runs go: ISSUE2PR_OUT, else the factory's `runs/`, else `~/.issue2pr`.
 fn out_root() -> PathBuf {
-    env::var("ISSUE2PR_OUT").map(PathBuf::from).unwrap_or_else(|_| {
-        Path::new(&env::var("HOME").unwrap_or_else(|_| ".".into())).join(".issue2pr")
-    })
+    if let Ok(dir) = env::var("ISSUE2PR_OUT") {
+        return PathBuf::from(dir);
+    }
+    if let Some(f) = Factory::locate(&repo_root()) {
+        return f.runs();
+    }
+    Path::new(&env::var("HOME").unwrap_or_else(|_| ".".into())).join(".issue2pr")
+}
+
+/// Moves Claude Code's files for a run's sessions into the run folder (see `claude_files`).
+fn tidy(run: &Path) {
+    let Some(config) = claude_files::config_dir() else { return };
+    match claude_files::collect(run, &config) {
+        Ok(moved) if !moved.is_empty() => telemetry::log(&format!("moved {} Claude Code file(s) into {}", moved.len(), run.join("claude").display())),
+        Ok(_) => {}
+        Err(e) => telemetry::log(&format!("could not move Claude Code's files into the run folder: {e}")),
+    }
+}
+
+/// The default pipeline: the factory's `pipelines/issue2pr.toml` when there is one, else the
+/// example that ships with the tool.
+fn default_pipeline() -> PathBuf {
+    Factory::locate(&repo_root())
+        .map(|f| f.pipelines().join("issue2pr.toml"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| repo_root().join("pipelines/issue2pr.toml"))
 }
 
 /// `git -C dir args`, trimmed stdout, or None.
@@ -72,13 +101,16 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
     let repo = fs::canonicalize(repo).unwrap_or_else(|e| die(&format!("repo dir: {e}")));
     let window: usize = env_or("ISSUE2PR_WINDOW", 1_000_000);
     let ratio: f64 = env_or("ISSUE2PR_RATIO", 0.4);
-    let overhead: usize = env_or("ISSUE2PR_OVERHEAD", 15_000);
-    let budget = ((window as f64 * ratio) as usize)
-        .checked_sub(overhead)
-        .unwrap_or_else(|| die("overhead is larger than the start limit"));
+    let start_limit = (window as f64 * ratio) as usize;
+    // Claude's own share of the context: one number from ISSUE2PR_OVERHEAD, or else measured
+    // per tool set in earlier runs.
+    let overhead = match env::var("ISSUE2PR_OVERHEAD") {
+        Ok(_) => Overhead::fixed(env_or("ISSUE2PR_OVERHEAD", 0)),
+        Err(_) => Overhead::learn(&out_root()),
+    };
     let job_budget: usize = env_or("ISSUE2PR_JOB_BUDGET", 20_000);
-    if job_budget >= budget {
-        die("job budget must be smaller than the context budget");
+    if job_budget >= start_limit {
+        die("job budget must be smaller than the start limit");
     }
     let repo_name = repo
         .file_name()
@@ -99,11 +131,12 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
             Err(e) => die(&format!("out dir {}: {e}", dir.display())),
         })
         .expect("an unused folder name");
-    let cache = out.join("../functions");
+    // Compiled function blocks, kept between runs.
+    let cache = Factory::locate(&repo_root()).map_or_else(|| out.join("../functions"), |f| f.root.join("cache/functions"));
     Cfg {
         model: env_or("ISSUE2PR_MODEL", "sonnet".to_string()),
         window,
-        budget,
+        start_limit,
         role_budget: env_or("ISSUE2PR_ROLE_BUDGET", 150),
         job_budget,
         compact_tries: env_or("ISSUE2PR_COMPACT_TRIES", 2),
@@ -185,10 +218,17 @@ fn print_outputs(outputs: &[(String, String)], json: bool) {
 }
 
 fn main() {
+    if let Some(f) = Factory::locate(&repo_root()) {
+        match f.apply_settings() {
+            Ok(set) if !set.is_empty() => eprintln!("issue2pr: settings from {}: {}", f.settings().display(), set.join(", ")),
+            Ok(_) => {}
+            Err(e) => die(&e),
+        }
+    }
     let mut args: Vec<String> = env::args().skip(1).collect();
     let mut pipeline_path = env::var("ISSUE2PR_PIPELINE")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| repo_root().join("pipelines/issue2pr.toml"));
+        .unwrap_or_else(|_| default_pipeline());
     if let Some(i) = args.iter().position(|a| a == "--pipeline") {
         let Some(path) = args.get(i + 1) else { die(USAGE) };
         pipeline_path = PathBuf::from(path);
@@ -231,17 +271,18 @@ fn main() {
             let mut shown: Vec<String> = cfg.inputs.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
             shown.sort();
             telemetry::log(&format!(
-                "{} with {}, model {}, start budget {} tokens (job section max {}, role max {}), artifacts in {}",
+                "{} with {}, model {}, start limit {} tokens (job section max {}, role max {}), artifacts in {}",
                 pipeline_path.display(),
                 if shown.is_empty() { "no inputs".into() } else { shown.join(", ") },
                 cfg.model,
-                cfg.budget,
+                cfg.start_limit,
                 cfg.job_budget,
                 cfg.role_budget,
                 cfg.out.display()
             ));
             let result = run(&cfg, &p);
             let rec = Record { cfg: &cfg, pipeline: &pipeline_path, origin: &origin_repo, ws: &ws, base: base_commit, started };
+            tidy(&cfg.root);
             match result {
                 Ok(outputs) => {
                     rec.write(Ok(&outputs));
@@ -257,6 +298,14 @@ fn main() {
                         telemetry::log(&format!("the worktree is kept for a look at {}", path.display()));
                     }
                     die(&format!("FAIL at {msg}"))
+                }
+            }
+        }
+        Some("tidy") => {
+            // For runs made before runs collected Claude Code's files themselves.
+            for entry in fs::read_dir(out_root()).into_iter().flatten().flatten() {
+                if entry.path().join("events.jsonl").is_file() {
+                    tidy(&entry.path());
                 }
             }
         }
@@ -342,7 +391,11 @@ impl Record<'_> {
         full["pipeline_blob"] = json!(git(&tool_dir, &["hash-object", &self.pipeline.to_string_lossy()]));
         full["sw_pipeline"] = json!({
             "commit": git(&tool_dir, &["rev-parse", "HEAD"]),
-            "dirty": git(&tool_dir, &["status", "--porcelain"]).map(|s| !s.is_empty()),
+            // Changes to tracked files only: an untracked file (say a pipeline being drafted)
+            // does not change what ran, so it is listed apart.
+            "dirty": git(&tool_dir, &["status", "--porcelain", "--untracked-files=no"]).map(|s| !s.is_empty()),
+            "untracked": git(&tool_dir, &["ls-files", "--others", "--exclude-standard"])
+                .map(|s| s.lines().map(String::from).collect::<Vec<_>>()),
         });
         full["target"] = json!({
             "path": self.origin,
@@ -353,8 +406,8 @@ impl Record<'_> {
         });
         full["settings"] = json!({
             "window": cfg.window,
-            "overhead": cfg.overhead,
-            "budget": cfg.budget,
+            "overhead": cfg.overhead.describe(),
+            "start_limit": cfg.start_limit,
             "role_budget": cfg.role_budget,
             "job_budget": cfg.job_budget,
             "compact_tries": cfg.compact_tries,

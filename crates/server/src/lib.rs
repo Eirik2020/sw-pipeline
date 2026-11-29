@@ -85,14 +85,24 @@ pub struct Options {
 }
 
 impl Options {
-    /// The repository's own pipeline, skills and built frontend (if it has been built).
+    /// The factory's default pipeline and library (see `pipeline::factory`), or the
+    /// repository's own without a factory, plus the skills and built frontend (if built).
     pub fn defaults() -> Options {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let built = root.join("web/dist");
+        let factory = pipeline::factory::Factory::locate(&root);
+        if let Some(Err(e)) = factory.as_ref().map(|f| f.apply_settings()) {
+            eprintln!("sw-server: {e}");
+        }
+        let pipeline = factory
+            .as_ref()
+            .map(|f| f.pipelines().join("issue2pr.toml"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| root.join("pipelines/issue2pr.toml"));
         Options {
-            pipeline: root.join("pipelines/issue2pr.toml"),
+            pipeline,
             skills: root.join("skills"),
-            library: root.join("library"),
+            library: factory.map_or_else(|| root.join("library"), |f| f.library()),
             web: built.join("index.html").is_file().then_some(built),
             port: 8787,
             picker: None,
