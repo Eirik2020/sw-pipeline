@@ -25,6 +25,8 @@ const USAGE: &str = "usage:
   issue2pr harvest [--all]                     fetch the state of each run's PR with gh
   issue2pr wiki add                            keep the cited facts of a report on stdin in the wiki
   issue2pr wiki prune                          remove stale wiki entries whose commit is in HEAD
+  issue2pr wiki query [TERM...] [--path PREFIX]... [--limit N]
+                                               show the valid wiki entries that match, or an index
 A pipeline is called like a function: each start block is an input, given by position or as
 --NAME VALUE (or --NAME=VALUE), and each pass block is an output.
 options:
@@ -228,8 +230,52 @@ fn print_outputs(outputs: &[(String, String)], json: bool) {
     }
 }
 
-/// `wiki add` and `wiki prune`, on the repository in the current folder and the wiki folder in
-/// ISSUE2PR_WIKI.
+struct Search {
+    terms: Vec<String>,
+    paths: Vec<String>,
+    limit: usize,
+}
+
+/// Reads `wiki query`'s arguments: terms, `--path` (repeated) and `--limit`. After `--`,
+/// everything is a term.
+fn parse_query(args: &[String]) -> Search {
+    let usage = |what: String| -> ! { die(&format!("{what}\n{USAGE}")) };
+    let mut search = Search { terms: vec![], paths: vec![], limit: wiki::QUERY_LIMIT };
+    let mut flags = true;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if flags && a == "--" {
+            flags = false;
+            continue;
+        }
+        let Some(flag) = a.strip_prefix("--").filter(|_| flags) else {
+            if a.trim().is_empty() {
+                usage("a term is blank".into());
+            }
+            search.terms.push(a.clone());
+            continue;
+        };
+        let (name, inline) = match flag.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (flag, None),
+        };
+        if name != "path" && name != "limit" {
+            usage(format!("unknown option --{name}"));
+        }
+        let value = inline.or_else(|| it.next().cloned()).unwrap_or_else(|| usage(format!("--{name} needs a value")));
+        if name == "limit" {
+            search.limit = value.parse().unwrap_or_else(|_| usage(format!("--limit {value} is not a number")));
+        } else if value.is_empty() {
+            usage("--path is empty".into());
+        } else {
+            search.paths.push(value);
+        }
+    }
+    search
+}
+
+/// `wiki add`, `wiki prune` and `wiki query`, on the repository in the current folder and the
+/// wiki folder in ISSUE2PR_WIKI.
 fn wiki_cmd(args: &[String]) {
     let folder = env::var_os("ISSUE2PR_WIKI").filter(|d| !d.is_empty() && d != "off").map(PathBuf::from);
     let repo = || env::current_dir().unwrap_or_else(|e| die(&format!("current folder: {e}")));
@@ -260,6 +306,21 @@ fn wiki_cmd(args: &[String]) {
             }
             None => println!("wiki is off (ISSUE2PR_WIKI), nothing removed"),
         },
+        ["query", ..] => {
+            let search = parse_query(&args[1..]);
+            let Some(folder) = folder else {
+                println!("The wiki is off.");
+                return;
+            };
+            let var = |key| env::var(key).ok().filter(|v| !v.is_empty());
+            let q = wiki::Query { terms: &search.terms, paths: &search.paths, limit: search.limit };
+            let (run, block) = (var("ISSUE2PR_RUN"), var("ISSUE2PR_BLOCK"));
+            let r = wiki::query(&folder, &repo(), &q, run.as_deref(), block.as_deref()).unwrap_or_else(|e| die(&e));
+            if let Some(w) = r.warning {
+                eprintln!("issue2pr: {w}");
+            }
+            println!("{}", r.text);
+        }
         _ => die(USAGE),
     }
 }

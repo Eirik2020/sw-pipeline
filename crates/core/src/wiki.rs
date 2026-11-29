@@ -6,13 +6,15 @@
 //! the cited file, wherever they moved to and however the whitespace changed.
 
 use crate::{process, telemetry};
-use std::collections::HashSet;
+use serde_json::json;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 const FILE: &str = "entries.tsv";
+const QUERIES: &str = "queries.jsonl";
 const HEADER: &str = "path\tline\tsnippet\tclaim\tcommit\tblock\trun\tadded";
 const GIT_LIMIT: Duration = Duration::from_secs(120);
 
@@ -402,6 +404,113 @@ pub fn prune(wiki: &Path, repo: &Path) -> Result<usize, String> {
     Ok(removed)
 }
 
+/// How many entries a query shows unless told otherwise.
+pub const QUERY_LIMIT: usize = 40;
+
+/// What to look for. With no terms and no paths, the query lists the index.
+pub struct Query<'a> {
+    /// An entry matches when one of these is in its path, claim or snippet, ignoring case.
+    pub terms: &'a [String],
+    /// An entry also matches when its path starts with one of these.
+    pub paths: &'a [String],
+    /// The most entries to show.
+    pub limit: usize,
+}
+
+/// The answer to a query.
+pub struct QueryReport {
+    /// What to print, without a final newline.
+    pub text: String,
+    /// Why the query could not be logged.
+    pub warning: Option<String>,
+}
+
+/// Answers a query with the entries that are valid for the repository `repo` is in, and logs it
+/// to `queries.jsonl` in the wiki folder, when that folder exists.
+pub fn query(wiki: &Path, repo: &Path, q: &Query, run: Option<&str>, block: Option<&str>) -> Result<QueryReport, String> {
+    let entries = read(wiki)?;
+    let (mut matched, mut shown, mut stale) = (0, 0, 0);
+    let mut lines = Vec::new();
+    if entries.is_empty() {
+        lines.push("The wiki is empty.".to_string());
+    } else {
+        let root = PathBuf::from(git_line(repo, &["rev-parse", "--show-toplevel"])?);
+        let mut valid: Vec<(usize, &Entry)> = entries
+            .iter()
+            .filter_map(|e| match check(&root, e) {
+                Status::Valid { line } => Some((line, e)),
+                Status::Stale => None,
+            })
+            .collect();
+        stale = entries.len() - valid.len();
+        if q.terms.is_empty() && q.paths.is_empty() {
+            let mut files = BTreeMap::new();
+            for (_, e) in &valid {
+                *files.entry(e.path.as_str()).or_insert(0) += 1;
+            }
+            lines.extend(files.iter().map(|(path, count)| format!("{path}: {count}")));
+            matched = valid.len();
+            lines.push(format!("Total: {matched}"));
+        } else {
+            let terms: Vec<String> = q.terms.iter().map(|t| collapse(t).to_lowercase()).collect();
+            valid.retain(|(_, e)| matches(e, &terms, q.paths));
+            valid.sort_by_key(|&(line, e)| (e.path.as_str(), line));
+            matched = valid.len();
+            valid.truncate(q.limit);
+            shown = valid.len();
+            let mut group = None;
+            for (line, e) in valid {
+                if group != Some(e.path.as_str()) {
+                    if group.is_some() {
+                        lines.push(String::new());
+                    }
+                    lines.push(format!("## {}", e.path));
+                    group = Some(e.path.as_str());
+                }
+                lines.push(format!("L{line}: {}", collapse(&e.claim)));
+                let fragments = e.snippet.split('\n').map(collapse).filter(|f| !f.is_empty());
+                lines.extend(fragments.map(|f| format!("  {}", code(&f))));
+            }
+            if matched == 0 {
+                lines.push("No entries match.".to_string());
+            }
+            if matched > shown {
+                lines.push(format!("{} more matched; narrow the terms.", matched - shown));
+            }
+        }
+        match stale {
+            0 => {}
+            1 => lines.push("1 stale entry hidden.".to_string()),
+            n => lines.push(format!("{n} stale entries hidden.")),
+        }
+    }
+    // A query by hand must not create the folder.
+    let warning = if wiki.is_dir() {
+        let record = json!({"time": telemetry::now_ms(), "run": run, "block": block,
+            "terms": q.terms, "paths": q.paths, "matched": matched, "shown": shown, "stale": stale});
+        telemetry::append_line(&wiki.join(QUERIES), &record).err()
+    } else {
+        None
+    };
+    Ok(QueryReport { text: lines.join("\n"), warning })
+}
+
+/// Whether one of the lowercased, collapsed `terms` is in the entry, or its path starts with one
+/// of `paths`.
+fn matches(entry: &Entry, terms: &[String], paths: &[String]) -> bool {
+    let texts = [entry.path.clone(), collapse(&entry.claim), collapse(&entry.snippet)].map(|t| t.to_lowercase());
+    terms.iter().any(|term| texts.iter().any(|t| t.contains(term.as_str())))
+        || paths.iter().any(|p| entry.path.starts_with(p.strip_prefix("./").unwrap_or(p)))
+}
+
+/// `fragment` as inline code, with a delimiter longer than any run of backticks in it.
+fn code(fragment: &str) -> String {
+    let longest = fragment.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let ticks = "`".repeat(longest + 1);
+    let pad = if fragment.starts_with('`') || fragment.ends_with('`') { " " } else { "" };
+    format!("{ticks}{pad}{fragment}{pad}{ticks}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,5 +689,151 @@ mod tests {
         assert_eq!(prune(&wiki, &repo).unwrap(), 1);
         assert_eq!(read(&wiki).unwrap(), kept);
         assert_eq!(prune(&wiki, &repo).unwrap(), 0);
+    }
+
+    /// A repository with `files`, and a wiki folder holding `entries`.
+    fn stocked(name: &str, files: &[(&str, &str)], entries: &[Entry]) -> (PathBuf, PathBuf) {
+        let (repo, wiki) = (folder(&format!("{name}-repo")), folder(&format!("{name}-wiki")));
+        run_git(&repo, &["init", "-q"]);
+        for (file, text) in files {
+            let path = repo.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        write(&wiki, entries).unwrap();
+        (repo, wiki)
+    }
+
+    fn claimed(path: &str, line: usize, snippet: &str, claim: &str) -> Entry {
+        Entry { claim: claim.into(), ..entry(path, line, snippet) }
+    }
+
+    fn ask(wiki: &Path, repo: &Path, terms: &[&str], paths: &[&str], limit: usize) -> String {
+        let owned = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (terms, paths) = (owned(terms), owned(paths));
+        let report = query(wiki, repo, &Query { terms: &terms, paths: &paths, limit }, None, None).unwrap();
+        assert_eq!(report.warning, None);
+        report.text
+    }
+
+    /// Two files with one entry each, to match against.
+    fn two_files(name: &str) -> (PathBuf, PathBuf) {
+        stocked(
+            name,
+            &[("src/Alpha.rs", "fn one() {}\n"), ("docs/beta.md", "two words\n")],
+            &[
+                claimed("src/Alpha.rs", 1, "fn one()", "The Parser starts here."),
+                claimed("docs/beta.md", 1, "two words", "A note."),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_term_matches_claim_path_or_snippet_ignoring_case() {
+        let (repo, wiki) = two_files("term");
+        let found = |terms: &[&str]| {
+            let text = ask(&wiki, &repo, terms, &[], QUERY_LIMIT);
+            (text.contains("## src/Alpha.rs"), text.contains("## docs/beta.md"))
+        };
+        assert_eq!(found(&["pARSER"]), (true, false));
+        assert_eq!(found(&["alpha"]), (true, false));
+        assert_eq!(found(&["TWO   Words"]), (false, true));
+        assert_eq!(found(&["parser", "note"]), (true, true));
+        assert_eq!(ask(&wiki, &repo, &["absent"], &[], QUERY_LIMIT), "No entries match.");
+    }
+
+    #[test]
+    fn a_path_prefix_matches_with_its_case_and_adds_to_the_terms() {
+        let (repo, wiki) = two_files("path");
+        let found = |terms: &[&str], paths: &[&str]| {
+            let text = ask(&wiki, &repo, terms, paths, QUERY_LIMIT);
+            (text.contains("## src/Alpha.rs"), text.contains("## docs/beta.md"))
+        };
+        assert_eq!(found(&[], &["src/"]), (true, false));
+        assert_eq!(found(&[], &["./src/Al"]), (true, false));
+        assert_eq!(found(&[], &["src/alpha"]), (false, false));
+        assert_eq!(found(&[], &["Alpha"]), (false, false));
+        assert_eq!(found(&["note"], &["src"]), (true, true));
+    }
+
+    #[test]
+    fn matches_are_grouped_by_file_at_their_current_lines() {
+        let (repo, wiki) = stocked(
+            "group",
+            &[("b.rs", "// moved\n// down\nfn b() {}\n"), ("a.rs", "fn a() {}\nlet t = '`';\nstruct S;\n")],
+            &[
+                claimed("b.rs", 1, "fn b()", "b   is\nhere."),
+                claimed("a.rs", 3, "struct S;", "S exists."),
+                claimed("a.rs", 1, "fn  a()\nlet t = '`';\n`", "a and a tick."),
+            ],
+        );
+        assert_eq!(
+            ask(&wiki, &repo, &["rs"], &[], QUERY_LIMIT),
+            "## a.rs\nL1: a and a tick.\n  `fn a()`\n  ``let t = '`';``\n  `` ` ``\nL3: S exists.\n  `struct S;`\n\n## b.rs\nL3: b is here.\n  `fn b()`"
+        );
+    }
+
+    #[test]
+    fn matches_past_the_limit_are_counted() {
+        let entries = [entry("a.rs", 3, "three"), entry("a.rs", 1, "one"), entry("a.rs", 2, "two")];
+        let (repo, wiki) = stocked("limit", &[("a.rs", "one\ntwo\nthree\n")], &entries);
+        assert_eq!(
+            ask(&wiki, &repo, &["claim"], &[], 1),
+            "## a.rs\nL1: claim\n  `one`\n2 more matched; narrow the terms."
+        );
+        assert_eq!(ask(&wiki, &repo, &["claim"], &[], 0), "3 more matched; narrow the terms.");
+    }
+
+    #[test]
+    fn stale_entries_are_hidden_and_counted() {
+        let entries = [entry("a.rs", 1, "one"), entry("a.rs", 1, "gone"), entry("no.rs", 1, "one")];
+        let (repo, wiki) = stocked("stale", &[("a.rs", "one\n")], &entries[..2]);
+        assert_eq!(ask(&wiki, &repo, &["claim"], &[], QUERY_LIMIT), "## a.rs\nL1: claim\n  `one`\n1 stale entry hidden.");
+        write(&wiki, &entries).unwrap();
+        assert_eq!(ask(&wiki, &repo, &["gone"], &[], QUERY_LIMIT), "No entries match.\n2 stale entries hidden.");
+    }
+
+    #[test]
+    fn a_query_for_nothing_lists_the_files() {
+        let entries = [entry("b.rs", 1, "one"), entry("a.rs", 1, "one"), entry("b.rs", 2, "two"), entry("a.rs", 1, "gone")];
+        let (repo, wiki) = stocked("index", &[("a.rs", "one\n"), ("b.rs", "one\ntwo\n")], &entries);
+        assert_eq!(ask(&wiki, &repo, &[], &[], 1), "a.rs: 1\nb.rs: 2\nTotal: 3\n1 stale entry hidden.");
+    }
+
+    #[test]
+    fn a_wiki_without_entries_is_empty() {
+        // Not a repository: an empty wiki needs no git.
+        let wiki = folder("empty");
+        assert_eq!(ask(&wiki, &wiki, &[], &[], QUERY_LIMIT), "The wiki is empty.");
+        write(&wiki, &[]).unwrap();
+        assert_eq!(ask(&wiki, &wiki, &["x"], &[], QUERY_LIMIT), "The wiki is empty.");
+        let missing = wiki.join("missing");
+        assert_eq!(ask(&missing, &wiki, &[], &[], QUERY_LIMIT), "The wiki is empty.");
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn every_query_is_logged() {
+        let entries = [entry("a.rs", 1, "one"), entry("a.rs", 2, "two"), entry("a.rs", 1, "gone")];
+        let (repo, wiki) = stocked("log", &[("a.rs", "one\ntwo\n")], &entries);
+        let (terms, paths) = (vec!["Claim".to_string()], vec!["./a".to_string()]);
+        let q = Query { terms: &terms, paths: &paths, limit: 1 };
+        query(&wiki, &repo, &q, Some("run-7"), Some("plan")).unwrap();
+        query(&wiki, &repo, &Query { terms: &[], paths: &[], limit: 1 }, None, None).unwrap();
+        let log = fs::read_to_string(wiki.join(QUERIES)).unwrap();
+        let mut records: Vec<serde_json::Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(records.len(), 2);
+        for record in &mut records {
+            let time = record.as_object_mut().unwrap().remove("time").unwrap();
+            assert!(time.as_u64().unwrap() > 0);
+        }
+        assert_eq!(
+            records[0],
+            json!({"run": "run-7", "block": "plan", "terms": ["Claim"], "paths": ["./a"], "matched": 2, "shown": 1, "stale": 1})
+        );
+        assert_eq!(
+            records[1],
+            json!({"run": null, "block": null, "terms": [], "paths": [], "matched": 2, "shown": 0, "stale": 1})
+        );
     }
 }
