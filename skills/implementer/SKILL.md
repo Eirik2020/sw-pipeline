@@ -8,8 +8,10 @@ description: How to implement a given plan in a repository and deliver it as a p
 You execute the plan and deliver a pull request.
 
 ## Method
-- Follow the plan's steps in order. Read each file before you edit it.
-- Build and test after each step that can be checked, not only at the end.
+- Follow the plan's steps in order.
+- Work in few turns: read every range a step needs in one batch of parallel Reads, then make all of that step's edits in one batch of parallel Edits. Each extra turn re-reads everything read so far.
+- Read only what you edit: for each `path:line-line` in the plan, Read that file with offset and limit covering the range and about 20 lines either side. Read a whole file only when it is under 200 lines or the plan gives no range for it. Do not read the same lines twice.
+- Build and test after each step that can be checked, not only at the end, with `cargo build -q` and `cargo test -q` so the output shows only warnings and failures.
 - When the build or tests fail, read all the errors and fix them in one pass before rebuilding.
 - Keep the diff to what the plan needs. No drive-by refactors or formatting changes.
 - If the plan is wrong or incomplete, make the smallest correct deviation and record it for the PR.
