@@ -1,0 +1,561 @@
+//! The wiki: facts about a repository, each tied to the code it cites, kept between runs.
+//!
+//! A report cites a fact as a bullet, `` - `path:line`: claim ``, followed by indented lines
+//! whose backticked pieces are the code the claim rests on. The facts are kept in
+//! `entries.tsv` in the wiki folder. A fact stays valid while all of its pieces are still in
+//! the cited file, wherever they moved to and however the whitespace changed.
+
+use crate::{process, telemetry};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+const FILE: &str = "entries.tsv";
+const HEADER: &str = "path\tline\tsnippet\tclaim\tcommit\tblock\trun\tadded";
+const GIT_LIMIT: Duration = Duration::from_secs(120);
+
+/// A cited bullet of a report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cited {
+    /// The cited file, relative to the repository root.
+    pub path: String,
+    /// The cited line, counted from 1 (the first one of a range).
+    pub line: usize,
+    /// The code fragments the claim rests on, one per line.
+    pub snippet: String,
+    /// What the report says about the code.
+    pub claim: String,
+}
+
+/// A fact kept in the wiki.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The cited file, relative to the repository root.
+    pub path: String,
+    /// The line of the first fragment when the entry was added.
+    pub line: usize,
+    /// The code fragments the claim rests on, one per line.
+    pub snippet: String,
+    /// What is said about the code.
+    pub claim: String,
+    /// The commit that was checked out when the entry was added.
+    pub commit: String,
+    /// The pipeline block that reported it.
+    pub block: String,
+    /// The run that reported it.
+    pub run: String,
+    /// When it was added, in milliseconds since the Unix epoch.
+    pub added: u64,
+}
+
+/// Whether an entry still matches the code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// Every fragment is in the file; `line` is where the first one is now.
+    Valid { line: usize },
+    /// The file or one of the fragments is gone.
+    Stale,
+}
+
+/// What `add` did with a report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddReport {
+    /// Cited bullets in the report.
+    pub found: usize,
+    /// New entries.
+    pub added: usize,
+    /// Entries that replaced one with the same path, snippet and claim.
+    pub replaced: usize,
+    /// Bullets that do not match the code, and were not kept.
+    pub rejected: usize,
+}
+
+/// The entries of the wiki folder `wiki`. A missing or empty file holds none.
+pub fn read(wiki: &Path) -> Result<Vec<Entry>, String> {
+    let file = wiki.join(FILE);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(format!("{}: {e}", file.display())),
+    };
+    if text.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut lines = text.strip_suffix('\n').unwrap_or(&text).split('\n');
+    if lines.next() != Some(HEADER) {
+        return Err(format!("{}:1: the header is not `{}`", file.display(), HEADER.replace('\t', " ")));
+    }
+    lines
+        .enumerate()
+        .map(|(i, line)| parse_row(line).map_err(|e| format!("{}:{}: {e}", file.display(), i + 2)))
+        .collect()
+}
+
+/// One line of `entries.tsv` after the header.
+fn parse_row(line: &str) -> Result<Entry, String> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    let [path, number, snippet, claim, commit, block, run, added] = fields[..] else {
+        return Err(format!("expected 8 fields, found {}", fields.len()));
+    };
+    Ok(Entry {
+        path: unescape(path)?,
+        line: number.parse().map_err(|_| format!("line `{number}` is not a number"))?,
+        snippet: unescape(snippet)?,
+        claim: unescape(claim)?,
+        commit: unescape(commit)?,
+        block: unescape(block)?,
+        run: unescape(run)?,
+        added: added.parse().map_err(|_| format!("added `{added}` is not a number"))?,
+    })
+}
+
+/// Replaces `entries.tsv` as a whole, so a reader never sees half of it.
+fn write(wiki: &Path, entries: &[Entry]) -> Result<(), String> {
+    let mut text = format!("{HEADER}\n");
+    for e in entries {
+        let fields = [
+            escape(&e.path),
+            e.line.to_string(),
+            escape(&e.snippet),
+            escape(&e.claim),
+            escape(&e.commit),
+            escape(&e.block),
+            escape(&e.run),
+            e.added.to_string(),
+        ];
+        text.push_str(&fields.join("\t"));
+        text.push('\n');
+    }
+    std::fs::create_dir_all(wiki).map_err(|e| format!("{}: {e}", wiki.display()))?;
+    let file = wiki.join(FILE);
+    let tmp = wiki.join(format!("{FILE}.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &file).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// A field as written in the file: backslash, tab and newline become `\\`, `\t` and `\n`.
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape(s: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some(other) => return Err(format!("unknown escape `\\{other}`")),
+            None => return Err("a backslash ends the field".into()),
+        }
+    }
+    Ok(out)
+}
+
+/// The cited bullets of a report that have at least one code fragment.
+pub fn parse(text: &str) -> Vec<Cited> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let Some((path, number, claim)) = citation(line) else { continue };
+        let own = indent(line);
+        let block: Vec<&str> = lines[i + 1..]
+            .iter()
+            .copied()
+            .take_while(|l| !l.trim().is_empty() && indent(l) > own && citation(l).is_none())
+            .collect();
+        let fragments = if block.is_empty() {
+            spans(claim)
+        } else {
+            block.iter().flat_map(|l| spans(l)).collect()
+        };
+        if !fragments.is_empty() {
+            found.push(Cited { path: path.into(), line: number, snippet: fragments.join("\n"), claim: claim.into() });
+        }
+    }
+    found
+}
+
+fn indent(line: &str) -> usize {
+    line.chars().take_while(|c| c.is_whitespace()).count()
+}
+
+/// The path, line and claim of a bullet like `` - `path:N-M`: claim ``.
+fn citation(line: &str) -> Option<(&str, usize, &str)> {
+    let bullet = line.trim_start().strip_prefix("- ")?;
+    let ticks = backticks(bullet);
+    if ticks == 0 {
+        return None;
+    }
+    let close = closing(&bullet[ticks..], ticks)?;
+    let cited = &bullet[ticks..ticks + close];
+    let claim = bullet[ticks + close + ticks..].strip_prefix(':')?.trim();
+    let (path, range) = cited.rsplit_once(':')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let first = match range.split_once('-') {
+        Some((first, last)) if digits(last) => first,
+        Some(_) => return None,
+        None => range,
+    };
+    if path.is_empty() || path.contains(char::is_whitespace) || !digits(first) || claim.is_empty() {
+        return None;
+    }
+    let number = first.parse().ok().filter(|&n| n >= 1)?;
+    Some((path, number, claim))
+}
+
+/// How many backticks `s` starts with.
+fn backticks(s: &str) -> usize {
+    s.bytes().take_while(|&b| b == b'`').count()
+}
+
+/// Where the next run of exactly `ticks` backticks starts in `s`.
+fn closing(s: &str, ticks: usize) -> Option<usize> {
+    let mut from = 0;
+    while let Some(i) = s[from..].find('`') {
+        let at = from + i;
+        let run = backticks(&s[at..]);
+        if run == ticks {
+            return Some(at);
+        }
+        from = at + run;
+    }
+    None
+}
+
+/// The backticked pieces of a line.
+fn spans(line: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut rest = line;
+    while let Some(open) = rest.find('`') {
+        let ticks = backticks(&rest[open..]);
+        rest = &rest[open + ticks..];
+        let Some(close) = closing(rest, ticks) else { continue };
+        let mut span = &rest[..close];
+        if ticks > 1 {
+            span = span.strip_prefix(' ').and_then(|s| s.strip_suffix(' ')).unwrap_or(span);
+        }
+        if !span.trim().is_empty() {
+            found.push(span);
+        }
+        rest = &rest[close + ticks..];
+    }
+    found
+}
+
+fn collapse(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Checks an entry against the files on disk under `repo`, the repository root. Whitespace does
+/// not count, and the fragments may be anywhere in the file, in any order.
+pub fn check(repo: &Path, entry: &Entry) -> Status {
+    let path = Path::new(&entry.path);
+    if !path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+        return Status::Stale;
+    }
+    let Ok(bytes) = std::fs::read(repo.join(path)) else { return Status::Stale };
+    // The file with its whitespace collapsed, and where each word starts in it, with its line.
+    let mut text = String::new();
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    for (n, line) in String::from_utf8_lossy(&bytes).split('\n').enumerate() {
+        for word in line.split_whitespace() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            words.push((text.len(), n + 1));
+            text.push_str(word);
+        }
+    }
+    let fragments: Vec<String> = entry.snippet.split('\n').map(collapse).filter(|f| !f.is_empty()).collect();
+    let Some(first) = fragments.first() else { return Status::Stale };
+    if !fragments.iter().all(|f| text.contains(f.as_str())) {
+        return Status::Stale;
+    }
+    // A fragment starts with a non-blank, so each occurrence starts inside a word.
+    let line_at = |at: usize| words[words.partition_point(|&(start, _)| start <= at) - 1].1;
+    let step = first.chars().next().map_or(1, char::len_utf8);
+    let occurrences = std::iter::successors(text.find(first.as_str()), |&at| {
+        text[at + step..].find(first.as_str()).map(|i| at + step + i)
+    });
+    match occurrences.map(line_at).min_by_key(|line| line.abs_diff(entry.line)) {
+        Some(line) => Status::Valid { line },
+        None => Status::Stale,
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<process::Output, String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args(args);
+    process::run(&mut cmd, None, GIT_LIMIT, false, "git")
+}
+
+/// The trimmed line git prints, or its stderr as the error.
+fn git_line(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let o = git(dir, args)?;
+    if !o.status.success() {
+        return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// The root of the repository `dir` is in, and its HEAD commit.
+fn root_and_head(dir: &Path) -> Result<(PathBuf, String), String> {
+    let root = PathBuf::from(git_line(dir, &["rev-parse", "--show-toplevel"])?);
+    let head = git_line(&root, &["rev-parse", "HEAD"])?;
+    Ok((root, head))
+}
+
+/// Keeps the cited facts of `report` that match the code of the repository `repo` is in. A fact
+/// with the same path, snippet and claim as an entry replaces it.
+pub fn add(wiki: &Path, repo: &Path, report: &str, block: &str, run: &str) -> Result<AddReport, String> {
+    // Read first, so that a malformed file fails here and is never overwritten.
+    let mut entries = read(wiki)?;
+    let (root, head) = root_and_head(repo)?;
+    let cited = parse(report);
+    let mut done = AddReport { found: cited.len(), added: 0, replaced: 0, rejected: 0 };
+    let mut seen = HashSet::new();
+    for c in cited {
+        if !seen.insert((c.path.clone(), c.snippet.clone(), c.claim.clone())) {
+            continue;
+        }
+        let mut entry = Entry {
+            path: c.path,
+            line: c.line,
+            snippet: c.snippet,
+            claim: c.claim,
+            commit: head.clone(),
+            block: block.into(),
+            run: run.into(),
+            added: telemetry::now_ms(),
+        };
+        let Status::Valid { line } = check(&root, &entry) else {
+            done.rejected += 1;
+            continue;
+        };
+        entry.line = line;
+        let same = |e: &&mut Entry| e.path == entry.path && e.snippet == entry.snippet && e.claim == entry.claim;
+        match entries.iter_mut().find(same) {
+            Some(old) => {
+                *old = entry;
+                done.replaced += 1;
+            }
+            None => {
+                entries.push(entry);
+                done.added += 1;
+            }
+        }
+    }
+    if done.added + done.replaced > 0 {
+        write(wiki, &entries)?;
+    }
+    Ok(done)
+}
+
+/// Removes the stale entries whose commit is in the HEAD of the repository `repo` is in, and
+/// returns how many. A stale entry from a commit HEAD does not contain, such as an unmerged
+/// branch, is kept: its code may still arrive.
+pub fn prune(wiki: &Path, repo: &Path) -> Result<usize, String> {
+    let entries = read(wiki)?;
+    let (root, head) = root_and_head(repo)?;
+    let before = entries.len();
+    let mut kept = Vec::with_capacity(before);
+    for entry in entries {
+        let remove = check(&root, &entry) == Status::Stale
+            && !entry.commit.is_empty()
+            && !entry.commit.starts_with('-')
+            && git(&root, &["merge-base", "--is-ancestor", &entry.commit, &head])?.status.success();
+        if !remove {
+            kept.push(entry);
+        }
+    }
+    let removed = before - kept.len();
+    if removed > 0 {
+        write(wiki, &kept)?;
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const SAMPLE: &str = r#"## Findings
+
+- `src/lib.rs:7`: `Counts` holds the three totals.
+  `pub struct Counts { pub lines: usize, pub words: usize, pub bytes: usize }`
+- `src/lib.rs:16-30`: `count` walks the bytes once.
+  - Starts from `let mut c = Counts { lines: 0, words: 0, bytes: data.len() };`
+  - Loops with `for &b in data {`
+  - A line ends where `if b == b'\n' {`, so a last line without `\n` is not counted.
+  - Words are split by `if b.is_ascii_whitespace() {`
+
+- `src/lib.rs:120`: `format_row` builds one output row.
+    `pub fn format_row(c: &Counts, name: &str) -> String`
+"#;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("issue2pr-wiki-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let mut all = vec!["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"];
+        all.extend_from_slice(args);
+        git_line(dir, &all).unwrap()
+    }
+
+    fn commit(repo: &Path, file: &str, text: &str) -> String {
+        fs::write(repo.join(file), text).unwrap();
+        run_git(repo, &["add", file]);
+        run_git(repo, &["commit", "-q", "-m", file]);
+        run_git(repo, &["rev-parse", "HEAD"])
+    }
+
+    fn entry(path: &str, line: usize, snippet: &str) -> Entry {
+        Entry {
+            path: path.into(),
+            line,
+            snippet: snippet.into(),
+            claim: "claim".into(),
+            commit: "abc".into(),
+            block: "research".into(),
+            run: "run-1".into(),
+            added: 5,
+        }
+    }
+
+    #[test]
+    fn parses_a_report() {
+        let found = parse(SAMPLE);
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|c| c.path == "src/lib.rs"));
+        assert_eq!(found.iter().map(|c| c.line).collect::<Vec<_>>(), [7, 16, 120]);
+        assert_eq!(
+            found.iter().map(|c| c.claim.as_str()).collect::<Vec<_>>(),
+            ["`Counts` holds the three totals.", "`count` walks the bytes once.", "`format_row` builds one output row."]
+        );
+        assert_eq!(found[0].snippet, "pub struct Counts { pub lines: usize, pub words: usize, pub bytes: usize }");
+        assert_eq!(
+            found[1].snippet.split('\n').collect::<Vec<_>>(),
+            [
+                "let mut c = Counts { lines: 0, words: 0, bytes: data.len() };",
+                "for &b in data {",
+                r"if b == b'\n' {",
+                r"\n",
+                "if b.is_ascii_whitespace() {",
+            ]
+        );
+        assert_eq!(found[2].snippet, "pub fn format_row(c: &Counts, name: &str) -> String");
+    }
+
+    #[test]
+    fn parses_edge_cases() {
+        assert!(parse("- `a.rs:1`: no code anywhere\n  more prose\n").is_empty());
+        for bad in ["- `a.rs:0`: `x`", "- `a.rs`: `x`", "- `a.rs:1` `x`", "- `a b.rs:1`: `x`", "- `a.rs:1-`: `x`", "- `a.rs:1`:"] {
+            assert!(parse(bad).is_empty(), "{bad}");
+        }
+        assert_eq!(parse("- `a.rs:1`: uses `x`")[0].snippet, "x");
+        assert_eq!(parse("- `a.rs:1`: c\n  `` a `b` c `` and `unmatched")[0].snippet, "a `b` c");
+        let nested = parse("- `a.rs:1`: parent\n  `one`\n  - `b.rs:2`: child\n    `two`\n");
+        assert_eq!(nested.len(), 2);
+        assert_eq!((nested[0].snippet.as_str(), nested[1].snippet.as_str()), ("one", "two"));
+    }
+
+    #[test]
+    fn fields_survive_the_file() {
+        let wiki = folder("escape");
+        let mut odd = entry("a\tb.rs", 3, "one\ntwo\t\\three \\t four\\");
+        odd.claim = "line\nbreak \\n\r".into();
+        let entries = vec![odd, entry("b.rs", 1, "x")];
+        write(&wiki, &entries).unwrap();
+        assert_eq!(read(&wiki).unwrap(), entries);
+        assert_eq!(fs::read_to_string(wiki.join(FILE)).unwrap().matches('\n').count(), 3);
+        assert!(unescape("a\\x").is_err());
+        assert!(unescape("a\\").is_err());
+    }
+
+    #[test]
+    fn a_malformed_file_names_the_line() {
+        let wiki = folder("malformed");
+        assert!(read(&wiki).unwrap().is_empty());
+        let text = format!("{HEADER}\na\t1\tx\tc\th\tb\tr\t2\na\t1\tx\tc\th\tb\tr\n");
+        fs::write(wiki.join(FILE), &text).unwrap();
+        let error = read(&wiki).unwrap_err();
+        assert!(error.contains("entries.tsv:3"), "{error}");
+        assert!(add(&wiki, &wiki, "", "", "").is_err());
+        assert_eq!(fs::read_to_string(wiki.join(FILE)).unwrap(), text);
+    }
+
+    #[test]
+    fn checks_against_the_code() {
+        let repo = folder("check");
+        let code = "pub struct Counts {\n    pub lines: usize,\n}\n";
+        fs::write(repo.join("lib.rs"), code).unwrap();
+        let e = entry("lib.rs", 1, "pub struct Counts { pub lines: usize, }");
+        assert_eq!(check(&repo, &e), Status::Valid { line: 1 });
+        fs::write(repo.join("lib.rs"), format!("// a\n// b\n{code}")).unwrap();
+        assert_eq!(check(&repo, &e), Status::Valid { line: 3 });
+        fs::write(repo.join("twice.rs"), "x();\n\n\n\nx();\n").unwrap();
+        assert_eq!(check(&repo, &entry("twice.rs", 4, "x();")), Status::Valid { line: 5 });
+        assert_eq!(check(&repo, &entry("lib.rs", 1, "pub words: usize")), Status::Stale);
+        assert_eq!(check(&repo, &entry("lib.rs", 1, "")), Status::Stale);
+        assert_eq!(check(&repo, &entry("gone.rs", 1, "x")), Status::Stale);
+        let name = repo.file_name().unwrap().to_string_lossy();
+        assert_eq!(check(&repo, &entry(&format!("../{name}/lib.rs"), 1, "pub")), Status::Stale);
+        assert_eq!(check(&repo, &entry(&repo.join("lib.rs").to_string_lossy(), 1, "pub")), Status::Stale);
+    }
+
+    #[test]
+    fn adding_twice_replaces() {
+        let (repo, wiki) = (folder("add-repo"), folder("add-wiki"));
+        run_git(&repo, &["init", "-q"]);
+        let head = commit(&repo, "a.rs", "// top\nfn a() {}\n");
+        fs::create_dir(repo.join("sub")).unwrap();
+        let report = "- `a.rs:9`: a exists\n  `fn a()`\n- `a.rs:9`: a exists\n  `fn a()`\n- `a.rs:1`: b exists\n  `fn b()`\n";
+        let first = add(&wiki, &repo.join("sub"), report, "research", "run-1").unwrap();
+        assert_eq!(first, AddReport { found: 3, added: 1, replaced: 0, rejected: 1 });
+        let second = add(&wiki, &repo, report, "plan", "run-2").unwrap();
+        assert_eq!(second, AddReport { found: 3, added: 0, replaced: 1, rejected: 1 });
+        let entries = read(&wiki).unwrap();
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!((e.commit.as_str(), e.line, e.block.as_str(), e.run.as_str()), (head.as_str(), 2, "plan", "run-2"));
+    }
+
+    #[test]
+    fn prunes_only_what_head_contains() {
+        let (repo, wiki) = (folder("prune-repo"), folder("prune-wiki"));
+        run_git(&repo, &["init", "-q"]);
+        let base = commit(&repo, "a.rs", "fn a() {}\n");
+        run_git(&repo, &["checkout", "-q", "-b", "side"]);
+        let side = commit(&repo, "b.rs", "fn b() {}\n");
+        run_git(&repo, &["checkout", "-q", "main"]);
+        let with = |snippet: &str, commit: &str| Entry { commit: commit.into(), ..entry("a.rs", 1, snippet) };
+        let kept = vec![with("fn a()", &base), with("fn side()", &side), with("fn x()", "0123456789"), with("fn y()", "")];
+        let mut entries = kept.clone();
+        entries.push(with("fn gone()", &base));
+        write(&wiki, &entries).unwrap();
+        assert_eq!(prune(&wiki, &repo).unwrap(), 1);
+        assert_eq!(read(&wiki).unwrap(), kept);
+        assert_eq!(prune(&wiki, &repo).unwrap(), 0);
+    }
+}
