@@ -292,8 +292,11 @@ fn wiki_cmd(args: &[String]) {
             };
             let var = |key| env::var(key).unwrap_or_default();
             let text = String::from_utf8_lossy(&report);
-            let r = wiki::add(&folder, &repo(), &text, &var("ISSUE2PR_BLOCK"), &var("ISSUE2PR_RUN"))
-                .unwrap_or_else(|e| die(&e));
+            // The wiki is a cache: a problem with it is a warning, and the report still goes on.
+            let r = match wiki::add(&folder, &repo(), &text, &var("ISSUE2PR_BLOCK"), &var("ISSUE2PR_RUN")) {
+                Ok(r) => r,
+                Err(e) => return telemetry::log(&format!("WARNING: wiki: nothing added: {e}")),
+            };
             telemetry::log(&format!(
                 "wiki: {} entries found, {} added, {} replaced, {} rejected as stale",
                 r.found, r.added, r.replaced, r.rejected

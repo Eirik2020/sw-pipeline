@@ -181,7 +181,7 @@ ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki query [TERM...] [--
 
 The shipped pipeline uses the wiki in four places. The `research` and `plan` agents are wired to the `wiki` service, so they can run `wiki query`: research starts with it, and the planner tries it to settle open questions. The step `wiki-research` adds the cited facts of the research before the plan gets it, and `wiki-implement` adds those in the **Wiki** section of the implementer's report (and any other cited bullet in it) before `verify-pr`.
 
-To compare runs with and without the wiki, run with `ISSUE2PR_WIKI=off`: the two steps only pass their input on, and queries print `The wiki is off.`. With the wiki on, a failing `wiki add` step fails the run, for example on a malformed `entries.tsv`, or in a folder without a git commit (which an `--in-place` run can be). `run.json` and `issue2pr report` show how much each run used the wiki (see Telemetry).
+To compare runs with and without the wiki, run with `ISSUE2PR_WIKI=off`: the two steps only pass their input on, and queries print `The wiki is off.`. A problem with the wiki never fails a run: when `wiki add` cannot add (for example on a malformed `entries.tsv`, or in a folder without a git commit), it prints a warning and still passes its input on. `run.json` and `issue2pr report` show how much each run used the wiki (see Telemetry).
 
 `wiki add` reads a report on stdin and writes it to stdout unchanged, so it can sit in a chain of commands. It keeps each cited fact, a bullet with indented lines below whose backticked pieces are the code the claim rests on:
 
