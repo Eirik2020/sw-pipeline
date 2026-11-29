@@ -481,7 +481,7 @@ fn run_graph(cfg: &Cfg, p: &Pipeline) -> Result<Vec<(String, String)>, String> {
                 continue;
             }
             Kind::Fail | Kind::Service => continue,
-            Kind::Step => run_step(cfg, b).map(single),
+            Kind::Step => run_step(cfg, b, &named_inputs(&values)).map(single),
             Kind::Agent => run_agent(cfg, p, b, &mut values, &mut sessions).map(single),
             Kind::Function => {
                 log(&format!("[{}] running function {}", b.id, b.source));
@@ -595,14 +595,29 @@ fn block_env(cfg: &Cfg, block: &str) -> Vec<(String, OsString)> {
     vars
 }
 
-fn run_step(cfg: &Cfg, b: &Block) -> Result<String, String> {
+/// `# <port>\n<value>` sections joined by a blank line.
+fn sections<'a>(parts: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    parts.map(|(port, value)| format!("# {port}\n{value}")).collect::<Vec<_>>().join("\n\n")
+}
+
+/// What a step reads on stdin: nothing, its single input as it is, or one section per input.
+fn step_input(inputs: &[(String, String)]) -> Option<String> {
+    match inputs {
+        [] => None,
+        [(_, only)] => Some(only.clone()),
+        many => Some(sections(many.iter().map(|(k, v)| (k.as_str(), v.as_str())))),
+    }
+}
+
+fn run_step(cfg: &Cfg, b: &Block, inputs: &[(String, String)]) -> Result<String, String> {
     let argv: Vec<String> = b.command.iter().map(|a| cfg.fill(a)).collect();
     log(&format!("[{}] running {}", b.id, argv.join(" ")));
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]).current_dir(&cfg.repo);
     cmd.envs(block_env(cfg, &b.id));
     let start = now_ms();
-    let res = process::run(&mut cmd, None, cfg.step_timeout, false, &argv[0]);
+    let input = step_input(inputs);
+    let res = process::run(&mut cmd, input.as_deref().map(str::as_bytes), cfg.step_timeout, false, &argv[0]);
     let mut ev = json!({ "block": b.id, "argv": argv, "ms": now_ms() - start });
     let out = match res {
         Ok(out) => out,
@@ -647,11 +662,7 @@ fn run_agent(
                 (port.to_string(), format!("{}.{sp}", src.id), v)
             })
             .collect();
-        let input = parts
-            .iter()
-            .map(|(k, _, v)| format!("# {k}\n{v}"))
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let input = sections(parts.iter().map(|(k, _, v)| (k.as_str(), v.as_str())));
         let total = est_tokens(&input);
         let parts_ev: Vec<_> = parts
             .iter()
@@ -767,4 +778,76 @@ fn run_agent(
     )?;
     sessions.insert(b.id.clone(), out.session);
     Ok(out.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A configuration whose repository and run folder are one new temp folder.
+    fn cfg(name: &str) -> Cfg {
+        let dir = std::env::temp_dir().join(format!("issue2pr-run-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Cfg {
+            model: "sonnet".into(),
+            window: 10_000,
+            start_limit: 4_000,
+            role_budget: 150,
+            job_budget: 1_000,
+            compact_tries: 1,
+            repo: dir.clone(),
+            wiki: None,
+            out: dir.clone(),
+            skills: dir.clone(),
+            base: dir.clone(),
+            cache: dir.clone(),
+            agent_timeout: Duration::from_secs(10),
+            step_timeout: Duration::from_secs(10),
+            inputs: HashMap::new(),
+            overhead: crate::overhead::Overhead::fixed(0),
+            tel: Telemetry::new(&dir).unwrap(),
+            root: dir,
+            scope: String::new(),
+        }
+    }
+
+    /// Runs `command`, a TOML array, as the step `say`.
+    fn step(cfg: &Cfg, command: &str, inputs: &[(&str, &str)]) -> String {
+        let toml = format!("[[block]]\nid = \"say\"\nkind = \"step\"\ncommand = {command}\n");
+        let p = Pipeline::from_toml(&toml).unwrap();
+        let inputs: Vec<(String, String)> = inputs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        run_step(cfg, p.block("say").unwrap(), &inputs).unwrap()
+    }
+
+    #[test]
+    fn a_step_without_inputs_gets_no_stdin() {
+        assert_eq!(step_input(&[]), None);
+        assert_eq!(step(&cfg("none"), r#"["cat"]"#, &[]), "");
+    }
+
+    #[test]
+    fn a_step_gets_a_single_input_as_it_is() {
+        assert_eq!(step(&cfg("one"), r#"["cat"]"#, &[("a", "first\nline")]), "first\nline");
+    }
+
+    #[test]
+    fn a_step_gets_several_inputs_in_sections() {
+        let out = step(&cfg("two"), r#"["cat"]"#, &[("a", "first"), ("b", "second")]);
+        assert_eq!(out, "# a\nfirst\n\n# b\nsecond");
+    }
+
+    #[test]
+    fn a_step_gets_the_block_environment() {
+        let mut cfg = cfg("env");
+        let command = r#"["sh", "-c", 'echo "$ISSUE2PR_WIKI"; echo "$ISSUE2PR_RUN"; echo "$ISSUE2PR_BLOCK"; echo "${PATH%%:*}"']"#;
+        let exe = std::env::current_exe().unwrap();
+        let run = cfg.root.file_name().unwrap().to_string_lossy().into_owned();
+        let expected = |wiki: &str| format!("{wiki}\n{run}\nsay\n{}", exe.parent().unwrap().display());
+        assert_eq!(step(&cfg, command, &[]), expected("off"));
+        cfg.wiki = Some(cfg.root.join("wiki"));
+        // The run is named after the top-level folder, also inside a subsystem.
+        cfg.out = cfg.root.join("inner");
+        assert_eq!(step(&cfg, command, &[]), expected(&cfg.root.join("wiki").display().to_string()));
+    }
 }

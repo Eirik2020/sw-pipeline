@@ -56,7 +56,8 @@ fn run(dir: &PathBuf, env: &[(&str, &str)]) -> (i32, String, String) {
         .env("SW_FACTORY", dir)
         .env_remove("ISSUE2PR_OUT")
         .env_remove("ISSUE2PR_PIPELINE")
-        .env_remove("ISSUE2PR_STEP_TIMEOUT");
+        .env_remove("ISSUE2PR_STEP_TIMEOUT")
+        .env_remove("ISSUE2PR_WIKI");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -68,6 +69,12 @@ fn run(dir: &PathBuf, env: &[(&str, &str)]) -> (i32, String, String) {
     )
 }
 
+/// `run.json` of the factory's only run.
+fn run_json(dir: &std::path::Path) -> serde_json::Value {
+    let run = std::fs::read_dir(dir.join("runs")).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+    serde_json::from_str(&std::fs::read_to_string(run.join("run.json")).unwrap()).unwrap()
+}
+
 #[test]
 fn the_factory_gives_the_default_pipeline_and_keeps_the_runs() {
     let dir = factory("runs", "");
@@ -75,6 +82,20 @@ fn the_factory_gives_the_default_pipeline_and_keeps_the_runs() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), "hello Ada");
     assert_eq!(std::fs::read_to_string(dir.join("runs/runs.jsonl")).unwrap().lines().count(), 1);
+    let wiki = PathBuf::from("wiki").join(dir.file_name().unwrap());
+    assert!(dir.join(&wiki).is_dir());
+    let recorded = run_json(&dir);
+    assert!(PathBuf::from(recorded["wiki"].as_str().unwrap()).ends_with(dir.join(&wiki)), "{recorded}");
+}
+
+#[test]
+fn the_wiki_can_be_turned_off() {
+    let dir = factory("wiki-off", "");
+    let (code, _, err) = run(&dir, &[("ISSUE2PR_WIKI", "off")]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("wiki: off"), "{err}");
+    assert_eq!(run_json(&dir).get("wiki"), Some(&serde_json::Value::Null));
+    assert!(!dir.join("wiki").exists());
 }
 
 #[test]
