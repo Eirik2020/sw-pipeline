@@ -42,6 +42,7 @@ Deviations: <number of deviations from the plan>
 3. **Deviations**: for each one, what the plan said, what you did instead, and why. Write `None` if there were none.
 4. **Verification**: each command you ran to check the work, and its result (pass and fail counts for tests).
 5. **Open issues**: what is left, what you were unsure of, and anything the reviewer should look at first. Write `None` if there is nothing.
+6. **Wiki**: facts about the code you changed that the next agent here needs (new or changed functions, types, behaviour), true for any issue, cited as on your branch: ``- `path:line`: claim `snippet` ``. Write `None` if there are none.
 
 ## Git mechanics
 - Create the branch named in your job role from the current HEAD before the first edit, with `git checkout -B <branch>`. It may exist from an earlier attempt; this replaces it.

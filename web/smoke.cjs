@@ -22,8 +22,8 @@ function check(ok, what) {
 
   await page.goto(url);
   await page.waitForSelector(".react-flow__node");
-  check((await page.locator(".react-flow__node").count()) === 11, "all 11 blocks render");
-  check((await page.locator(".react-flow__edge").count()) === 17, "all 17 lines render");
+  check((await page.locator(".react-flow__node").count()) === 14, "all 14 blocks render");
+  check((await page.locator(".react-flow__edge").count()) === 24, "all 24 lines render");
   await page.waitForSelector("text=Pipeline is valid");
   check(true, "the shipped pipeline validates as valid");
 
@@ -215,12 +215,12 @@ function check(ok, what) {
   await page.mouse.click(mid.x, mid.y);
   await page.keyboard.press("Delete");
   await settle();
-  check((await edges()) === 16, "the Delete key removes the selected line");
+  check((await edges()) === 23, "the Delete key removes the selected line");
 
   await page.locator(".react-flow__node", { hasText: "verify-pr" }).first().click();
   await page.click("#edit-delete");
   await settle();
-  check((await nodes()) === 10, "the Delete button removes the selected block");
+  check((await nodes()) === 13, "the Delete button removes the selected block");
 
   await page.click("#file-save-as");
   await page.waitForSelector(".files .file");
@@ -233,7 +233,7 @@ function check(ok, what) {
 
   await page.reload();
   await page.waitForSelector("text=copy.toml: Opened copy.toml");
-  check((await nodes()) === 10, "a reload returns to the file that was open");
+  check((await nodes()) === 13, "a reload returns to the file that was open");
 
   await page.click("#file-open");
   await page.waitForSelector(".files .file:has-text('copy.toml')");
@@ -241,7 +241,7 @@ function check(ok, what) {
   await page.click(".files .file:has-text('issue2pr.toml')");
   await page.waitForSelector("text=issue2pr.toml: Opened issue2pr.toml");
   await settle();
-  check((await nodes()) === 11 && (await edges()) === 17, "Open browses up a folder and loads the untouched original");
+  check((await nodes()) === 14 && (await edges()) === 24, "Open browses up a folder and loads the untouched original");
 
   await page.click("text=+ agent");
   await page.click("#file-new");
