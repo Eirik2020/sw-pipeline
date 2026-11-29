@@ -109,6 +109,12 @@ Headless run against a repository with GitHub issues:
 cd /path/to/target-repo && /path/to/sw-pipeline/target/release/issue2pr run --issue 123
 ```
 
+Each run works in a fresh git worktree of the repository, in the run's artifact folder, detached at the newest commit of `origin`'s default branch (after a fetch). The agents never touch your checkout or its uncommitted files. A passed run removes the worktree; a failed run keeps it for a look. `--in-place` works in the folder itself, and so does a folder that is not a git repository or has no commits yet. Each run gets its own artifact folder.
+
+A rerun of the same issue replaces the earlier attempt: the implementer resets branch `issue-N` and pushes it with `--force-with-lease`, so an open PR from the earlier run shows the new attempt.
+
+A hung agent or command is stopped after its timeout (see Settings), with everything it started, and the run fails with an ERROR.
+
 Inputs can be given by position (`issue2pr run 123`) or by name (`--issue 123` or `--issue=123`). `--repo DIR` sets the folder the blocks run in (default: the current folder). One output prints as it is, several print under `## name` headings, and `--json` prints them as one JSON object. Artifacts go to `~/.issue2pr/<repo>-<pipeline>-<time>/` (or under `ISSUE2PR_OUT`).
 
 Validate the pipeline, or print it as a Mermaid flowchart:
@@ -173,3 +179,5 @@ cd web && SMOKE_URL=http://127.0.0.1:8787 node smoke.cjs
 | `ISSUE2PR_COMPACT_TRIES` | 2 | Compaction attempts before feedback |
 | `ISSUE2PR_SKILLS` | `./skills` | Skill folder |
 | `ISSUE2PR_OUT` | `~/.issue2pr` | Where run artifacts go |
+| `ISSUE2PR_AGENT_TIMEOUT` | 1800 | Seconds one agent call may take before it is stopped and the run fails |
+| `ISSUE2PR_STEP_TIMEOUT` | 300 | Seconds one step command or function block may take |

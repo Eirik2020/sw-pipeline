@@ -320,7 +320,7 @@ pub fn run(env: &Env, file: &Path, inputs: &[(String, String)]) -> Result<Vec<(S
     for (k, v) in env.vars {
         cmd.env(k, v);
     }
-    let out = cmd.output().map_err(|e| format!("cannot start {python}: {e}"))?;
+    let out = crate::process::run(&mut cmd, None, env.timeout, false, &python)?;
     if !out.status.success() {
         let msg = tail(&String::from_utf8_lossy(&out.stderr), 3000);
         return Err(if msg.is_empty() { format!("the function exited with {}", out.status) } else { msg });

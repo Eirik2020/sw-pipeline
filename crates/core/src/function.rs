@@ -273,6 +273,8 @@ pub struct Env<'a> {
     pub cwd: &'a Path,
     /// Extra environment variables for the function.
     pub vars: &'a [(String, String)],
+    /// How long the function may run before it is stopped.
+    pub timeout: std::time::Duration,
 }
 
 fn harness(file: &Path, sig: &Signature) -> String {
@@ -351,7 +353,7 @@ fn run_rust(env: &Env, file: &Path, inputs: &[(String, String)]) -> Result<Vec<(
     for (k, v) in env.vars {
         cmd.env(k, v);
     }
-    let out = cmd.output().map_err(|e| format!("cannot start the function: {e}"))?;
+    let out = crate::process::run(&mut cmd, None, env.timeout, false, "the function")?;
     if !out.status.success() {
         let msg = tail(&String::from_utf8_lossy(&out.stderr), 3000);
         return Err(if msg.is_empty() { format!("the function exited with {}", out.status) } else { msg });

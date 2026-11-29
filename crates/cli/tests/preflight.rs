@@ -1,0 +1,143 @@
+//! A run works in a fresh git worktree of the target repository, and hung commands are stopped.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const PIPELINE: &str = r#"
+[[block]]
+id = "issue"
+kind = "start"
+ports = [{ name = "run", dir = "out", type = "context" }]
+
+[[block]]
+id = "work"
+kind = "step"
+command = ["sh", "-c", "COMMAND"]
+ports = [
+  { name = "after", dir = "in", type = "context" },
+  { name = "out", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+]
+
+[[block]]
+id = "pass"
+kind = "pass"
+ports = [{ name = "in", dir = "in", type = "context" }]
+
+[[block]]
+id = "fail"
+kind = "fail"
+ports = [{ name = "in", dir = "in", type = "error" }]
+
+[[line]]
+from = "issue.run"
+to = "work.after"
+[[line]]
+from = "work.out"
+to = "pass.in"
+[[line]]
+from = "work.fail"
+to = "fail.in"
+"#;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A bare `origin` with two commits, and a checkout of it that is one commit behind and has
+/// an uncommitted file.
+fn setup(name: &str, command: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("issue2pr-pre-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("flow")).unwrap();
+    std::fs::write(dir.join("flow/p.toml"), PIPELINE.replace("COMMAND", command)).unwrap();
+    git(&dir, &["init", "-q", "--bare", "origin.git"]);
+    git(&dir, &["clone", "-q", "origin.git", "mine"]);
+    let mine = dir.join("mine");
+    git(&mine, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    git(&mine, &["push", "-q", "origin", "HEAD:main"]);
+    git(&dir, &["clone", "-q", "origin.git", "other"]);
+    git(&dir.join("other"), &["commit", "-q", "--allow-empty", "-m", "second"]);
+    git(&dir.join("other"), &["push", "-q", "origin", "HEAD:main"]);
+    std::fs::write(mine.join("draft.txt"), "work in progress").unwrap();
+    dir
+}
+
+fn cli(dir: &Path, repo: &Path, env: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_issue2pr"));
+    cmd.arg("--pipeline").arg(dir.join("flow/p.toml")).args(["run", "--repo"]).arg(repo).arg("7");
+    cmd.env("ISSUE2PR_OUT", dir.join("out"));
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn a_run_works_in_a_fresh_worktree_at_the_newest_remote_commit() {
+    let dir = setup("worktree", "touch made-by-run; git log -1 --format=%s; git status --porcelain; pwd");
+    let mine = dir.join("mine");
+    let (code, out, err) = cli(&dir, &mine, &[]);
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "second", "the worktree starts at origin's newest commit: {out}");
+    assert_eq!(lines[1], "?? made-by-run", "the worktree is clean, without the checkout's draft: {out}");
+    assert!(lines[2].contains("/out/") && lines[2].ends_with("/worktree"), "{out}");
+    assert!(err.contains("working in a fresh worktree"), "{err}");
+    assert!(!mine.join("made-by-run").exists(), "the run must not touch the person's checkout");
+    assert!(mine.join("draft.txt").exists());
+    assert_eq!(git(&mine, &["log", "-1", "--format=%s"]), "first", "the checkout is not moved");
+    assert_eq!(git(&mine, &["worktree", "list"]).lines().count(), 1, "a passed run removes its worktree");
+}
+
+#[test]
+fn a_failed_run_keeps_its_worktree_for_a_look() {
+    let dir = setup("failed", "echo broken >&2; exit 3");
+    let (code, _, err) = cli(&dir, &dir.join("mine"), &[]);
+    assert_eq!(code, 1);
+    assert!(err.contains("the worktree is kept for a look at"), "{err}");
+    assert_eq!(git(&dir.join("mine"), &["worktree", "list"]).lines().count(), 2);
+}
+
+#[test]
+fn a_hung_step_is_stopped_and_fails_the_run() {
+    let dir = setup("hang", "sleep 30 & sleep 30");
+    let start = std::time::Instant::now();
+    let (code, _, err) = cli(&dir, &dir.join("mine"), &[("ISSUE2PR_STEP_TIMEOUT", "1")]);
+    assert_eq!(code, 1);
+    assert!(err.contains("FAIL at work -> fail: ERROR: sh did not finish within 1s and was stopped"), "{err}");
+    assert!(start.elapsed().as_secs() < 20, "the run waited for the hung step and its children");
+}
+
+#[test]
+fn a_repository_without_commits_is_worked_on_in_place() {
+    let dir = setup("empty", "pwd");
+    let empty = dir.join("empty");
+    git(&dir, &["init", "-q", "empty"]);
+    let (code, out, err) = cli(&dir, &empty, &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("has no commits yet"), "{err}");
+    assert_eq!(out.trim(), std::fs::canonicalize(&empty).unwrap().to_str().unwrap());
+}
+
+#[test]
+fn every_run_gets_its_own_artifact_folder() {
+    let dir = setup("folders", "true");
+    for _ in 0..3 {
+        assert_eq!(cli(&dir, &dir.join("mine"), &[]).0, 0);
+    }
+    assert_eq!(std::fs::read_dir(dir.join("out")).unwrap().filter(|e| e.as_ref().unwrap().file_name() != "functions").count(), 3);
+}

@@ -7,6 +7,7 @@ for a in "$@"; do
   prev="$a"
 done
 input=$(cat)
+[ "$STUB_HANG" = 1 ] && sleep 60
 [ -n "$STUB_LOG" ] && echo "${prompt%%$'\n'*}|${tools# }" >> "$STUB_LOG"
 long=$(printf 'x%.0s' $(seq 1 20000))
 if [[ "$prompt" == Compress* ]]; then
