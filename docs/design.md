@@ -1,0 +1,47 @@
+# sw-pipeline design notes
+
+The working decisions behind the PoC. Each point says whether it came from the user or was proposed by Claude.
+
+## Goal
+
+Issue in, pull request out. The user reviews only the PR. This is a proof of concept: a wrong PR is acceptable because a human reviews it, and other QA work is deferred.
+
+## Chain
+
+`research → plan → implement`, one model. Each agent is a fresh `claude -p` process, so the handoff text is the next agent's whole starting context.
+
+- The planner gets the issue plus the research. The implementer gets only the plan (user).
+- Researchers cite `path:line` plus a snippet, never memory (user).
+
+## Context budget (user)
+
+- At most 40% of an agent's context window may be occupied at the start of its task.
+- 40% = overhead (Claude's system prompt and tools) + job role + skills + input context.
+- The job role is short (under a paragraph) and has its own budget. Role plus skills have a cap.
+- The input context gets whatever is left over.
+
+## Compaction and feedback
+
+- Compaction sits on the line, like a gain block in Simulink (user).
+- Each compaction attempt prints a WARNING. After X attempts it fails (user).
+- On failure, the sending node is resumed with the error and rewrites its own output: feedback (user). After 2 rounds the run stops with `ERROR: <from> handoff to <to> failed at compaction` (Claude's cap).
+
+## Diagram model
+
+- **Block:** an agent (role + skills), a deterministic step, a service, or a terminal. A line is not a block (user).
+- **Port:** name + direction (`in` | `out`) + type. Inputs, outputs, calls, fail and success are all ports (user).
+- **Transaction** port type: the `out` end starts a request and the `in` end responds, on one drawn line (user). A transaction has exactly one responder for now (user, keep it simple).
+- **Data fan-out** is pub/sub: one publisher, many subscribers, no reply (user).
+- **Permissions:** an agent's tools are what its wired transaction ports reach (Claude's proposal, following "drawn arrows = permissions").
+- **Validity:** a pipeline must have a start, a pass and a fail condition (user). Claude adds: every port is wired, the types match, and pass is reachable from start.
+
+## Architecture (user)
+
+- Frontend and backend are decoupled. The backend runs headless, and the frontend can be replaced.
+- The pipeline file is the source of truth. The GUI only reads and writes it.
+- Rust is preferred, not required.
+
+## Deferred (user)
+
+- A job coordinator that splits jobs too large for one line, using handoff failures as the signal. Deferred until the single line works.
+- Scatter-gather (one transaction fanned out to several responders, with a merge rule).

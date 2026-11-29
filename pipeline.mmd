@@ -1,0 +1,20 @@
+flowchart LR
+  classDef agent fill:#dbe7fb,stroke:#2f6fd6,color:#1b1f27
+  classDef stop fill:#fbe0dc,stroke:#c0392b,color:#1b1f27
+  start([Issue number]) --> fetch["gh issue view"]
+  fail([Stop with error]):::stop
+  a_research["<b>research</b><br/><i>Research this repository for the issue in your input context.</i><br/>skills: researcher<br/>tools: Read, Grep, Glob"]:::agent
+  a_plan["<b>plan</b><br/><i>Make an implementation plan for the issue in your input context.</i><br/>skills: planner<br/>tools: Read, Grep, Glob"]:::agent
+  a_implement["<b>implement</b><br/><i>Implement the plan in your input context on branch {branch}, then open a pull request that closes #{n}.</i><br/>skills: implementer<br/>tools: Read, Grep, Glob, Edit, Write, Bash(git:*), Bash(gh pr create:*), Bash(cargo:*)"]:::agent
+  fetch --> a_research
+  fetch -. "context for research too big" .-> fail
+  a_research -. "too big: feedback" .-> a_research
+  a_research -. "handoff to plan failed at compaction" .-> fail
+  fetch --> a_plan
+  a_research -- "compact if over budget" --> a_plan
+  a_plan -. "too big: feedback" .-> a_plan
+  a_plan -. "handoff to implement failed at compaction" .-> fail
+  a_plan -- "compact if over budget" --> a_implement
+  a_implement --> verify{"gh pr view issue-N<br/>PR exists?"}
+  verify -- yes --> url([PR URL: you review])
+  verify -- no --> fail
