@@ -1,4 +1,5 @@
-//! `issue2pr wiki add` passes the report through unchanged and keeps its cited facts.
+//! `issue2pr wiki add` passes the report through unchanged and keeps its cited facts, and
+//! `issue2pr wiki query` shows them.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,11 +14,12 @@ fn folder(name: &str) -> PathBuf {
     dir
 }
 
-/// Runs `wiki add` in `dir` with REPORT on stdin. There is no factory and no pipeline file.
-fn add(dir: &Path, wiki: Option<&Path>) -> Output {
+/// `issue2pr wiki ...` in `dir`. There is no factory and no pipeline file.
+fn wiki_command(dir: &Path, args: &[&str], wiki: Option<&Path>) -> Command {
     let missing = dir.join("missing");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_issue2pr"));
-    cmd.args(["wiki", "add"])
+    cmd.arg("wiki")
+        .args(args)
         .current_dir(dir)
         .env("SW_FACTORY", &missing)
         .env("ISSUE2PR_PIPELINE", missing.join("pipeline.toml"))
@@ -30,7 +32,12 @@ fn add(dir: &Path, wiki: Option<&Path>) -> Output {
     if let Some(wiki) = wiki {
         cmd.env("ISSUE2PR_WIKI", wiki);
     }
-    let mut child = cmd.spawn().unwrap();
+    cmd
+}
+
+/// Runs `wiki add` in `dir` with REPORT on stdin.
+fn add(dir: &Path, wiki: Option<&Path>) -> Output {
+    let mut child = wiki_command(dir, &["add"], wiki).spawn().unwrap();
     child.stdin.take().unwrap().write_all(REPORT).unwrap();
     child.wait_with_output().unwrap()
 }
@@ -70,4 +77,58 @@ fn add_keeps_the_facts() {
     assert_eq!(out.stdout, REPORT);
     assert!(err.contains("wiki: 1 entries found, 1 added, 0 replaced, 0 rejected as stale"), "{err}");
     assert!(wiki.join("entries.tsv").is_file());
+}
+
+#[test]
+fn query_says_when_the_wiki_is_off() {
+    let dir = folder("query-off");
+    for wiki in [None, Some(Path::new("off"))] {
+        let out = wiki_command(&dir, &["query", "a"], wiki).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "The wiki is off.\n");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[test]
+fn query_of_a_new_wiki_says_it_is_empty() {
+    let (dir, wiki) = (folder("query-empty-repo"), folder("query-empty-store"));
+    let out = wiki_command(&dir, &["query"], Some(&wiki)).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "The wiki is empty.\n");
+    assert_eq!(std::fs::read_to_string(wiki.join("queries.jsonl")).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn query_shows_what_was_added_and_logs_the_caller() {
+    let (repo, wiki) = (folder("query-repo"), folder("query-store"));
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+    git(&repo, &["add", "a.rs"]);
+    git(&repo, &["commit", "-q", "-m", "a"]);
+    assert!(add(&repo, Some(&wiki)).status.success());
+    let out = wiki_command(&repo, &["query", "exists", "--limit=5"], Some(&wiki))
+        .env("ISSUE2PR_RUN", "run-7")
+        .env("ISSUE2PR_BLOCK", "plan")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "## a.rs\nL1: a exists\n  `fn a()`\n");
+    let log = std::fs::read_to_string(wiki.join("queries.jsonl")).unwrap();
+    assert!(log.contains(r#""run":"run-7""#), "{log}");
+    assert!(log.contains(r#""block":"plan""#), "{log}");
+}
+
+#[test]
+fn query_refuses_bad_arguments() {
+    let dir = folder("query-usage");
+    let bad: [&[&str]; 5] = [&["--all"], &["--limit", "many"], &["--path"], &["--path="], &[" "]];
+    for args in bad {
+        let out = wiki_command(&dir, &[&["query"], args].concat(), None).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(err.contains("usage:"), "{args:?}: {err}");
+    }
+    let out = wiki_command(&dir, &["query", "--", "--all"], None).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
