@@ -13,7 +13,7 @@ You execute the plan and deliver a pull request.
 - When the build or tests fail, read all the errors and fix them in one pass before rebuilding.
 - Keep the diff to what the plan needs. No drive-by refactors or formatting changes.
 - If the plan is wrong or incomplete, make the smallest correct deviation and record it for the PR.
-- Everything you need is in the plan and the repository. Do not fetch the issue.
+- Everything you need is in your input (the issue and the plan) and the repository. Do not fetch the issue. When the plan refers to text in the issue, such as a sample or a fixture, take it from the issue verbatim.
 
 ## Tools
 - Change files with Edit and Write only, not with scripts (python, sed, shell redirection).
