@@ -324,7 +324,7 @@ fn short(s: &str, n: usize) -> String {
 fn tidy_path(s: &str) -> String {
     match s.find("/worktree/") {
         Some(i) => {
-            let start = s[..i].rfind(|c: char| c == ' ' || c == '"' || c == '\'').map_or(0, |j| j + 1);
+            let start = s[..i].rfind([' ', '"', '\'']).map_or(0, |j| j + 1);
             format!("{}{}", &s[..start], &s[i + "/worktree/".len()..])
         }
         None => s.to_string(),
@@ -497,12 +497,22 @@ fn plan_vs_outcome(dir: &Path, run: &Value, plan: &str, report: &str) -> Value {
     });
     // Files the plan sets out to change: those named on the numbered step lines and on the
     // headings of its test section (other mentions are often "no change to ...").
-    let step_lines: Vec<&str> = section(plan, "Steps").into_iter().filter(|l| l.chars().next().is_some_and(|c| c.is_ascii_digit())).collect();
-    let test_lines: Vec<&str> = section(plan, "Tests").into_iter().filter(|l| l.trim_start().starts_with("**") || l.starts_with('#')).collect();
-    let planned: HashSet<String> = files_named(&[step_lines, test_lines].concat().join("\n"));
-    let planned_changed: Vec<&String> = changed.iter().filter(|f| planned.iter().any(|p| p == *f)).collect();
-    let unplanned: Vec<&String> = changed.iter().filter(|f| !planned.iter().any(|p| p == *f)).collect();
-    let mut unchanged: Vec<&String> = planned.iter().filter(|p| !changed.contains(p)).collect();
+    let lines: Vec<&str> = [section(plan, "Steps"), section(plan, "Tests")].concat().into_iter().filter(|l| !negated(l)).collect();
+    let planned_text = lines.join("\n");
+    let planned: HashSet<String> = files_named(&planned_text);
+    // Folders and globs the plan names (`src/chips/gen/*.rs`, `tools/glue-gen/`) plan every
+    // file under them, so "regenerate with glue-gen" plans its output without naming each file.
+    let areas = planned_areas(&planned_text);
+    let is_planned = |f: &String| planned.iter().any(|p| p == f) || areas.iter().any(|a| covers(a, f));
+    let planned_changed: Vec<&String> = changed.iter().filter(|f| is_planned(f)).collect();
+    let unplanned: Vec<&String> = changed.iter().filter(|f| !is_planned(f)).collect();
+    // A planned file that was not changed counts only if it is a file of the repository: plans
+    // also name placeholders (`<part>.json`), run artifacts and files that live elsewhere.
+    let in_repo = |f: &str| match (repo.as_deref(), head) {
+        (Some(r), Some(h)) => std::process::Command::new("git").arg("-C").arg(r).args(["cat-file", "-e", &format!("{h}:{f}")]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()),
+        _ => !f.contains('*') && !f.contains('<'),
+    };
+    let mut unchanged: Vec<&String> = planned.iter().filter(|p| !changed.contains(p) && !generated.contains(p) && in_repo(p)).collect();
     unchanged.sort();
     let steps = section(plan, "Steps")
         .iter()
@@ -567,6 +577,35 @@ fn plan_vs_outcome(dir: &Path, run: &Value, plan: &str, report: &str) -> Value {
 }
 
 /// The added lines of the run's diff, from the target repository, when it still has the commits.
+/// A plan line that says a file stays as it is ("no change to `src/main.rs`").
+fn negated(line: &str) -> bool {
+    let l = line.to_lowercase();
+    ["no change", "unchanged", "stays as", "stay as", "do not change", "don't change", "do not touch", "don't touch", "leave ", "out of scope"].iter().any(|m| l.contains(m))
+}
+
+/// Folders (a path ending in `/`, or with no extension in its last part) and globs named in
+/// backticks.
+pub fn planned_areas(text: &str) -> Vec<String> {
+    backticks(text)
+        .into_iter()
+        .filter(|s| s.contains('/') && !s.contains(' ') && !s.contains('<') && !s.starts_with('-'))
+        .filter(|s| {
+            let last = s.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            s.contains('*') || s.ends_with('/') || !last.contains('.')
+        })
+        .map(|s| s.trim_start_matches("./").to_string())
+        .collect()
+}
+
+/// Whether a planned folder or glob covers `file`.
+pub fn covers(area: &str, file: &str) -> bool {
+    if area.contains('*') {
+        glob(area, file)
+    } else {
+        file.starts_with(&format!("{}/", area.trim_end_matches('/')))
+    }
+}
+
 /// The run's target repository, or the factory's `repos/` copy if it has moved there since.
 fn repo_of(dir: &Path, run: &Value) -> Option<PathBuf> {
     let repo = PathBuf::from(run["target"]["path"].as_str()?);
@@ -764,7 +803,7 @@ pub fn analyze_run(dir: &Path) -> Option<Value> {
                 "by_kind": waste_by,
             },
             "whole_file_reads": whole_reads,
-            "carried_tokens": calls.iter().map(|c| carried(c)).sum::<f64>().round(),
+            "carried_tokens": calls.iter().map(carried).sum::<f64>().round(),
             "top_carried": top.iter().take(5).map(|c| json!({
                 "tool": c.name,
                 "command": short(&tidy_path(&c.command()), 80),
@@ -1148,6 +1187,16 @@ pub fn report(runs: &[Value], skipped: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_and_globs_plan_their_files() {
+        let areas = planned_areas("8. **`tools/glue-gen`.** Regenerate `src/chips/gen/*.rs`; see `docs/CHIPS.md` and `src/crc/`.");
+        assert!(areas.iter().any(|a| covers(a, "tools/glue-gen/src/emit.rs")));
+        assert!(areas.iter().any(|a| covers(a, "src/chips/gen/stm32f401re.rs")));
+        assert!(areas.iter().any(|a| covers(a, "src/crc/mod.rs")));
+        assert!(!areas.iter().any(|a| covers(a, "docs/CHIPS.md")));
+        assert!(negated("No change to `src/main.rs`: it already uses `select`."));
+    }
 
     #[test]
     fn globs_match_folders() {
