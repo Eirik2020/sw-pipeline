@@ -1,6 +1,6 @@
 // Browser smoke test of the editor against a running sw-server.
 // Start sw-server on a scratch folder that holds issue2pr.toml and an empty folder sub/, and pass that
-// folder as SMOKE_DIR. The test writes sub/copy.toml.
+// folder as SMOKE_DIR. Pass an empty scratch folder as --library. The test writes sub/copy.toml.
 // Usage: SMOKE_URL=http://127.0.0.1:8787 SMOKE_SHOT=editor.png node smoke.cjs
 const { chromium } = require("playwright");
 
@@ -45,6 +45,50 @@ function check(ok, what) {
   const nodes = () => page.locator(".react-flow__node").count();
   const edges = () => page.locator(".react-flow__edge").count();
   const settle = () => page.waitForTimeout(300);
+
+  const node = (id) => page.locator(`.react-flow__node[data-id="${id}"]`);
+  await node("research").click();
+  await page.click("#lib-save");
+  check((await page.inputValue("#lib-name")) === "research", "saving one block suggests its id as the name");
+  await page.click("#lib-confirm");
+  await page.waitForSelector('text=Saved "research" to the library');
+
+  await node("plan").click();
+  await node("implement").click({ modifiers: ["Control"] });
+  await page.click("#lib-save");
+  await page.waitForSelector("text=2 blocks and the 1 line(s) between them");
+  await page.fill("#lib-name", "plan-implement");
+  await page.click("#lib-confirm");
+  await page.waitForSelector('text=Saved "plan-implement" to the library');
+  check(true, "a block and a group of blocks are saved to the library");
+
+  await page.click("#file-new");
+  await page.click("#discard-confirm");
+  await settle();
+  await page.click("#lib-open");
+  await page.click(".lib-item .file:has-text('plan-implement')");
+  await settle();
+  check((await nodes()) === 2 && (await edges()) === 1, "a saved group is inserted into another pipeline with its line");
+  for (let i = 0; i < 2; i++) {
+    await page.click("#lib-open");
+    await page.click(".lib-item .file:has-text('research')");
+    await settle();
+  }
+  check((await node("research").count()) === 1 && (await node("research-2").count()) === 1, "inserting twice gives the copy a fresh id");
+  await node("research-2").click();
+  check((await page.inputValue("#block-role")).startsWith("Research this repository"), "the inserted copy keeps its role");
+
+  await page.click("#lib-open");
+  await page.click(".lib-item:has-text('plan-implement') .lib-remove");
+  await page.waitForFunction(() => document.querySelectorAll(".lib-item").length === 1);
+  check(true, "an entry can be removed from the library");
+  await page.click("text=Close");
+
+  await page.click("#file-open");
+  await page.click("#discard-confirm");
+  await page.click(".files .file:has-text('issue2pr.toml')");
+  await page.waitForSelector("text=issue2pr.toml: Opened issue2pr.toml");
+  await settle();
 
   await page.click(".react-flow__pane", { position: { x: 30, y: 30 } });
   const mid = await page.locator(".react-flow__edge .react-flow__edge-path").first().evaluate((path) => {

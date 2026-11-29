@@ -1,6 +1,6 @@
 //! `sw-server`: the headless backend on its own. See the library docs for the API.
 //!
-//!   sw-server [--pipeline FILE] [--skills DIR] [--web DIR] [--port N] [--open]
+//!   sw-server [--pipeline FILE] [--skills DIR] [--library DIR] [--web DIR] [--port N] [--open]
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -21,6 +21,9 @@ async fn main() {
     }
     if let Some(s) = arg(&args, "--skills") {
         opts.skills = PathBuf::from(s);
+    }
+    if let Some(l) = arg(&args, "--library") {
+        opts.library = PathBuf::from(l);
     }
     if let Some(w) = arg(&args, "--web") {
         opts.web = Some(PathBuf::from(w));

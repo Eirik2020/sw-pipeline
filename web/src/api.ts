@@ -15,6 +15,10 @@ export interface Listing {
   startup: string;
 }
 
+async function done(res: Response): Promise<void> {
+  if (!res.ok) throw new Error(await res.text());
+}
+
 const q = (file: string) => `?file=${encodeURIComponent(file)}`;
 
 export const api = {
@@ -42,6 +46,15 @@ export const api = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(p),
     }).then((r) => json<{ errors: string[] }>(r)),
+  library: () => fetch("/api/library").then((r) => json<{ name: string; pipeline: Pipeline }[]>(r)),
+  saveToLibrary: (name: string, p: Pipeline) =>
+    fetch(`/api/library/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(p),
+    }).then(done),
+  removeFromLibrary: (name: string) =>
+    fetch(`/api/library/${encodeURIComponent(name)}`, { method: "DELETE" }).then(done),
   skills: () => fetch("/api/skills").then((r) => json<string[]>(r)),
   run: (file: string, issue: number, repo: string) =>
     fetch("/api/runs", {

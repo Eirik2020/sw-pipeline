@@ -23,7 +23,9 @@ const nodeTypes = { block: BlockNode };
 type Dialog =
   | { kind: "open" }
   | { kind: "saveas" }
-  | { kind: "discard"; what: string; then: () => void };
+  | { kind: "discard"; what: string; then: () => void }
+  | { kind: "savelib"; name: string; taken: string[] }
+  | { kind: "library"; items: { name: string; pipeline: Pipeline }[] };
 
 const LAST = "sw-pipeline.file";
 
@@ -266,6 +268,95 @@ export function App() {
     setDirty(true);
   };
 
+  const chosen = nodes.filter((n) => n.selected);
+
+  /** The selected blocks plus the lines that run between them, as a reusable fragment. */
+  const fragment = (): Pipeline => {
+    const ids = new Set(chosen.map((n) => n.id));
+    return {
+      block: pipeline.block.filter((b) => ids.has(b.id)),
+      line: pipeline.line.filter((l) => ids.has(l.from.split(".")[0]) && ids.has(l.to.split(".")[0])),
+    };
+  };
+
+  const askLibraryName = async () => {
+    try {
+      const items = await api.library();
+      setDialog({
+        kind: "savelib",
+        name: chosen.length === 1 ? chosen[0].id : "",
+        taken: items.map((i) => i.name),
+      });
+    } catch (e) {
+      setStatus(`Could not read the library: ${(e as Error).message}`);
+    }
+  };
+
+  const saveToLibrary = async (name: string) => {
+    try {
+      await api.saveToLibrary(name, fragment());
+      setDialog(null);
+      setStatus(`Saved "${name}" to the library`);
+    } catch (e) {
+      setStatus(`Could not save to the library: ${(e as Error).message}`);
+    }
+  };
+
+  const openLibrary = async () => {
+    try {
+      setDialog({ kind: "library", items: await api.library() });
+    } catch (e) {
+      setStatus(`Could not read the library: ${(e as Error).message}`);
+    }
+  };
+
+  const removeFromLibrary = async (name: string) => {
+    try {
+      await api.removeFromLibrary(name);
+      setDialog({ kind: "library", items: await api.library() });
+    } catch (e) {
+      setStatus(`Could not remove "${name}": ${(e as Error).message}`);
+    }
+  };
+
+  /** Inserts a copy of a library fragment: fresh ids, placed in the middle of the view. */
+  const insert = (name: string, frag: Pipeline) => {
+    const taken = new Set(nodes.map((n) => n.id));
+    const ids = new Map<string, string>();
+    for (const b of frag.block) {
+      let id = b.id;
+      for (let i = 2; taken.has(id); i++) id = `${b.id}-${i}`;
+      taken.add(id);
+      ids.set(b.id, id);
+    }
+    const box = document.querySelector(".canvas")?.getBoundingClientRect();
+    const centre = rf.current?.screenToFlowPosition({
+      x: box ? box.left + box.width / 2 : 400,
+      y: box ? box.top + box.height / 2 : 300,
+    }) ?? { x: 200, y: 200 };
+    const snap = (v: number) => Math.round(v / GRID) * GRID;
+    const dx = snap(centre.x) - Math.min(...frag.block.map((b) => b.x));
+    const dy = snap(centre.y) - Math.min(...frag.block.map((b) => b.y));
+    const added = frag.block.map((b) => ({ ...b, id: ids.get(b.id)!, x: b.x + dx, y: b.y + dy }));
+    const end = (e: string) => {
+      const [b, port] = e.split(".");
+      return `${ids.get(b)}.${port}`;
+    };
+    const all = [...blocks, ...added];
+    setNodes((ns) => [
+      ...ns.map((n) => ({ ...n, selected: false })),
+      ...added.map((b) => ({ ...toNode(b), selected: true })),
+    ]);
+    setEdges((es) => [
+      ...es.map((e) => ({ ...e, selected: false })),
+      ...frag.line.map((l) => toEdge(all, { from: end(l.from), to: end(l.to) })),
+    ]);
+    setSelected(added.length === 1 ? added[0].id : null);
+    setDirty(true);
+    setDialog(null);
+    setStatus(`Inserted "${name}" from the library`);
+  };
+
   const saveTo = async (name: string): Promise<boolean> => {
     try {
       const r = await api.save(name, pipeline);
@@ -337,6 +428,10 @@ export function App() {
     });
 
   useEffect(() => {
+    if (dirty) setStatus("Edited");
+  }, [dirty]);
+
+  useEffect(() => {
     document.title = `${file ? base(file) : "untitled"}${dirty ? " *" : ""} - sw-pipeline`;
   }, [file, dirty]);
 
@@ -379,7 +474,7 @@ export function App() {
 
   const current = blocks.find((b) => b.id === selected);
 
-  const state = running ? "Running" : dirty ? "Unsaved changes" : status;
+  const state = running ? "Running" : `${status}${dirty ? " · unsaved changes" : ""}`;
 
   return (
     <div className="app">
@@ -419,6 +514,16 @@ export function App() {
                 <span className="tool-icon">✕</span>
                 Delete
               </button>
+              <button
+                id="lib-save"
+                className="tool"
+                onClick={askLibraryName}
+                disabled={chosen.length === 0}
+                title="Save the selected blocks, and the lines between them, for reuse"
+              >
+                <span className="tool-icon">⇪</span>
+                To library
+              </button>
             </div>
             <h4>EDIT</h4>
           </section>
@@ -429,6 +534,10 @@ export function App() {
                   <span className={`tool-icon mini kind-${k}`} />+ {k}
                 </button>
               ))}
+              <button id="lib-open" className="tool" onClick={openLibrary} title="Insert a saved block">
+                <span className="tool-icon">▤</span>
+                Saved
+              </button>
             </div>
             <h4>LIBRARY</h4>
           </section>
@@ -552,7 +661,80 @@ export function App() {
       {dialog && (
         <div className="modal-back" onClick={() => setDialog(null)}>
           <div className="modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
-            {dialog.kind !== "discard" && (
+            {dialog.kind === "savelib" && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  saveToLibrary(dialog.name.trim());
+                }}
+              >
+                <h3>Save to library</h3>
+                <p className="muted">
+                  {chosen.length === 1
+                    ? `Block ${chosen[0].id}`
+                    : `${chosen.length} blocks and the ${fragment().line.length} line(s) between them`}
+                </p>
+                <label htmlFor="lib-name">Name</label>
+                <input
+                  id="lib-name"
+                  autoFocus
+                  value={dialog.name}
+                  onChange={(e) => setDialog({ ...dialog, name: e.target.value })}
+                />
+                {dialog.taken.includes(dialog.name.trim()) && (
+                  <p className="warn-text">"{dialog.name.trim()}" is in the library and will be replaced.</p>
+                )}
+                <div className="modal-actions">
+                  <button type="button" onClick={() => setDialog(null)}>
+                    Cancel
+                  </button>
+                  <button
+                    id="lib-confirm"
+                    type="submit"
+                    className="default"
+                    disabled={!/^[A-Za-z0-9_-]+$/.test(dialog.name.trim())}
+                  >
+                    {dialog.taken.includes(dialog.name.trim()) ? "Replace" : "Save"}
+                  </button>
+                </div>
+              </form>
+            )}
+            {dialog.kind === "library" && (
+              <>
+                <h3>Insert from library</h3>
+                <ul className="files">
+                  {dialog.items.map((item) => (
+                    <li key={item.name} className="lib-item">
+                      <button className="file" onClick={() => insert(item.name, item.pipeline)}>
+                        {item.name}
+                        <span className="muted">
+                          {" "}
+                          {item.pipeline.block.length === 1
+                            ? item.pipeline.block[0].kind
+                            : `${item.pipeline.block.length} blocks`}
+                        </span>
+                      </button>
+                      <button
+                        className="lib-remove"
+                        aria-label={`Remove ${item.name} from the library`}
+                        onClick={() => removeFromLibrary(item.name)}
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                  {dialog.items.length === 0 && (
+                    <li className="muted empty">
+                      The library is empty. Select blocks and use "To library" to save them.
+                    </li>
+                  )}
+                </ul>
+                <div className="modal-actions">
+                  <button onClick={() => setDialog(null)}>Close</button>
+                </div>
+              </>
+            )}
+            {(dialog.kind === "open" || dialog.kind === "saveas") && (
               <FileDialog
                 mode={dialog.kind === "open" ? "open" : "save"}
                 dir={file ? dirOf(file) : undefined}
