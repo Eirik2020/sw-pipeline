@@ -277,7 +277,7 @@ Like `wiki`, the `adr` commands need no pipeline file, and use the wiki folder i
 
 An agent that cannot write files carries its drafts in its report: a line `ADRs: N`, and a section `## Draft ADRs` with each draft in full, headed `# ADR-draft-N: Title (YYYY-MM-DD)`, with the line `Status: proposed`, then `Tags`, `Paths`, an optional `Supersedes` and the four sections. A draft ends at the next draft, at another `# ` heading, or at a `## ` heading that is not one of the four.
 
-`issue2pr adr gate` is a step command that reads such a report on stdin. With `ADRs: 0`, or no `ADRs:` line, it writes the report to stdout unchanged. With drafts, it writes each to `<run>/adr/draft-<slug>.md` (`ISSUE2PR_RUN_DIR`), prints each in full to stderr with the command that approves it, and exits 1, so the run stops. A wrong count, a draft with a bad shape or one over the size limit is an error, and nothing is written.
+`issue2pr adr gate` is a step command that reads such a report on stdin. With `ADRs: 0`, or no `ADRs:` line, it writes the report to stdout unchanged. With drafts, it writes each to `<run>/adr/draft-<slug>.md` (`ISSUE2PR_RUN_DIR`), prints each in full to stderr with the command that approves it, adds it to the pending list `adr/pending.tsv`, and exits 1, so the run stops. `issue2pr adr pending` prints every draft that waits for approval, in full, with its approve command. Approving a draft takes it off the list, and deleting its draft file discards it. A wrong count, a draft with a bad shape or one over the size limit is an error, and nothing is written.
 
 ### Approval
 

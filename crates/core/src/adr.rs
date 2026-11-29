@@ -38,6 +38,7 @@ const ARCHIVE: &str = "archive";
 const APPROVALS: &str = "approvals.tsv";
 const QUERIES: &str = "queries.jsonl";
 const MISSES: &str = "misses.jsonl";
+const PENDING: &str = "pending.tsv";
 const SECTIONS: [&str; 4] = ["Context", "Decision", "Rejected", "Consequences"];
 
 /// The status of an ADR.
@@ -522,6 +523,56 @@ pub type Confirm<'a> = dyn FnMut(&str, &str) -> Result<bool, String> + 'a;
 
 /// Adds a draft to the store, when `confirm` agrees: it gets the next id, and the ADRs it
 /// supersedes are archived. Returns the id and file, or None when declined.
+/// Records drafts that wait for the owner's approval in `adr/pending.tsv` (draft path, title,
+/// run, time), so they can be listed without reading run logs.
+pub fn add_pending(wiki: &Path, drafts: &[(PathBuf, String)], run: &str) -> Result<(), String> {
+    let dir = wiki.join(DIR);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut rows = std::fs::read_to_string(dir.join(PENDING)).unwrap_or_default();
+    for (path, text) in drafts {
+        let title = parse(text).map(|a| a.title).unwrap_or_default();
+        let clean = |s: &str| s.replace(['\t', '\n'], " ");
+        rows.push_str(&format!("{}\t{}\t{}\t{}\n", clean(&path.display().to_string()), clean(&title), clean(run), telemetry::now_ms()));
+    }
+    let file = dir.join(PENDING);
+    std::fs::write(&file, rows).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// The drafts that wait for approval, with their full text, oldest first. A draft whose file is
+/// gone is dropped from the list, so deleting a draft file discards it.
+pub fn pending(wiki: &Path) -> Result<Vec<(PathBuf, String)>, String> {
+    let file = wiki.join(DIR).join(PENDING);
+    let Ok(rows) = std::fs::read_to_string(&file) else { return Ok(vec![]) };
+    let mut kept = String::new();
+    let mut found = Vec::new();
+    for row in rows.lines() {
+        let path = PathBuf::from(row.split('\t').next().unwrap_or_default());
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if !found.iter().any(|(p, _): &(PathBuf, String)| *p == path) {
+                kept.push_str(row);
+                kept.push('\n');
+                found.push((path, text));
+            }
+        }
+    }
+    if kept != rows {
+        std::fs::write(&file, kept).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    Ok(found)
+}
+
+/// Takes an approved draft off the pending list.
+fn remove_pending(wiki: &Path, draft: &Path) -> Result<(), String> {
+    let file = wiki.join(DIR).join(PENDING);
+    let Ok(rows) = std::fs::read_to_string(&file) else { return Ok(()) };
+    let same = |row: &str| {
+        let p = Path::new(row.split('\t').next().unwrap_or_default());
+        p == draft || (p.canonicalize().ok().is_some() && p.canonicalize().ok() == draft.canonicalize().ok())
+    };
+    let kept: String = rows.lines().filter(|r| !same(r)).map(|r| format!("{r}\n")).collect();
+    std::fs::write(&file, kept).map_err(|e| format!("{}: {e}", file.display()))
+}
+
 pub fn approve(wiki: &Path, draft: &Path, note: &str, max: usize, confirm: &mut Confirm) -> Result<Option<(String, PathBuf)>, String> {
     let at = |e: String| format!("{}: {e}", draft.display());
     // Read once, so that what is shown is what is stored.
@@ -568,6 +619,7 @@ pub fn approve(wiki: &Path, draft: &Path, note: &str, max: usize, confirm: &mut 
     for old in &superseded {
         restate(wiki, old, Status::Superseded, &format!("by {id}"))?;
     }
+    remove_pending(wiki, draft)?;
     Ok(Some((id, path)))
 }
 
@@ -787,6 +839,22 @@ mod tests {
 
     fn rows(wiki: &Path) -> Vec<String> {
         fs::read_to_string(wiki.join("adr/approvals.tsv")).unwrap_or_default().lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn drafts_stay_pending_until_approved_or_deleted() {
+        let wiki = folder("pending");
+        let run = folder("pending-run");
+        let (a, b) = (run.join("draft-a.md"), run.join("draft-b.md"));
+        let text = draft("A thing", "src/", "");
+        fs::write(&a, &text).unwrap();
+        fs::write(&b, &text).unwrap();
+        add_pending(&wiki, &[(a.clone(), text.clone()), (b.clone(), text.clone())], "run-1").unwrap();
+        assert_eq!(pending(&wiki).unwrap().iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(), [a.clone(), b.clone()]);
+        fs::remove_file(&b).unwrap();
+        assert_eq!(pending(&wiki).unwrap().len(), 1);
+        approve(&wiki, &a, "", DEFAULT_BYTES, &mut |_, _| Ok(true)).unwrap().unwrap();
+        assert!(pending(&wiki).unwrap().is_empty());
     }
 
     #[test]
