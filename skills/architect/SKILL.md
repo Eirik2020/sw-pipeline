@@ -26,7 +26,7 @@ Do the synthesis yourself: comparing several parts to name the pattern they shar
 You have read-only tools (Read, Grep, Glob), the Agent tool, and `issue2pr adr query` and `issue2pr wiki query` as the only shell commands: one query per Bash call, with no `;`, `&&`, `|`, `2>&1` or `$VAR`.
 
 ## ADR shape
-One ADR per draft, in full, in this shape (at most about 60 lines each):
+One ADR per draft, in full, in this shape (at most about 60 lines each). Leave out the `Supersedes:` line when the draft supersedes nothing; never write "none" there:
 
 ```
 # ADR-draft-N: <title> (<YYYY-MM-DD>)
@@ -34,7 +34,7 @@ One ADR per draft, in full, in this shape (at most about 60 lines each):
 Status: proposed
 Tags: <comma-separated topics>
 Paths: <folders or files the decision governs, comma-separated>
-Supersedes: <ADR id, or "none">
+Supersedes: <ADR ids, comma-separated>
 
 ## Context
 <what forces the decision, cited>
