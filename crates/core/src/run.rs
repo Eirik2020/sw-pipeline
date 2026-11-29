@@ -357,9 +357,23 @@ fn job_section(cfg: &Cfg, b: &Block) -> Result<(String, String), String> {
     Ok((system, prompt))
 }
 
+/// A warning for a tool pattern that can never match what it seems to allow: Claude Code's `:*`
+/// matches whole words, so `Bash(python3 -I tools/:*)` allows `python3 -I tools/ x` but not
+/// `python3 -I tools/check.py`. `Bash(python3 -I tools/*)` is the pattern meant.
+pub fn pattern_warning(tool: &str) -> Option<String> {
+    let inner = tool.strip_prefix("Bash(")?.strip_suffix(")")?;
+    let prefix = inner.strip_suffix(":*")?;
+    prefix.ends_with('/').then(|| {
+        format!("warning: tool `{tool}` matches only `{prefix}` followed by a space (`:*` is whole words); `Bash({prefix}*)` allows any path under it")
+    })
+}
+
 /// Checks every agent's job section before anything runs, and reports each node's split.
 pub fn precheck(cfg: &Cfg, p: &Pipeline) -> Result<(), String> {
     for b in p.blocks.iter().filter(|b| b.kind == Kind::Agent) {
+        for w in cfg.tools_of(p, b).iter().filter_map(|t| pattern_warning(t)) {
+            log(&format!("{}: {w}", b.id));
+        }
         let (system, prompt) = job_section(cfg, b)?;
         let job = est_tokens(&system) + est_tokens(&prompt);
         let tools = cfg.tools_of(p, b);
@@ -933,5 +947,13 @@ to = "write.requests"
         cfg.repo_tools = vec!["Bash(checks/run.sh:*)".into(), "Bash(cargo:*)".into()];
         assert_eq!(cfg.tools_of(&p, p.block("reader").unwrap()), vec!["Read"]);
         assert_eq!(cfg.tools_of(&p, p.block("writer").unwrap()), vec!["Edit", "Bash(cargo:*)", "Bash(checks/run.sh:*)"]);
+    }
+
+    #[test]
+    fn a_word_pattern_ending_in_a_slash_is_warned_about() {
+        assert!(pattern_warning("Bash(python3 -I tools/:*)").unwrap().contains("Bash(python3 -I tools/*)"));
+        assert_eq!(pattern_warning("Bash(python3 -I tools/*)"), None);
+        assert_eq!(pattern_warning("Bash(cargo:*)"), None);
+        assert_eq!(pattern_warning("Read"), None);
     }
 }
