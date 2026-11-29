@@ -147,6 +147,8 @@ fn agent(
     let tmp = cfg.root.join("tmp");
     fs::create_dir_all(&tmp).ok();
     cmd.env("TMPDIR", &tmp);
+    // And its caches (~/.cache/claude-cli-nodejs/<cwd>, with MCP logs) too.
+    cmd.env("XDG_CACHE_HOME", cfg.root.join("cache"));
     cmd.current_dir(&cfg.repo).args([
         "-p",
         prompt,

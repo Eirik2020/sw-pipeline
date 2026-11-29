@@ -66,6 +66,10 @@ fn main() {
     // The web view's own data (local storage, caches) goes in the factory too, when there is one.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let data = pipeline::factory::Factory::locate(&root).map(|f| f.root.join("editor"));
+    if let Some(dir) = &data {
+        // WebKit keeps its cache under XDG_CACHE_HOME, apart from the data directory.
+        std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
+    }
     let mut web_context = wry::WebContext::new(data);
     let _webview = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(format!("http://{addr}"))
