@@ -6,11 +6,17 @@
 //!   PUT  /api/pipeline?file=PATH  save, creating the file if needed (always written, errors returned)
 //!   GET  /api/info                the startup file, and whether system file dialogs are available
 //!   POST /api/dialog              show a system Open or Save dialog: {"mode": "open"|"save", "dir", "name"}
-//!   POST /api/validate            validate a pipeline without saving
+//!   POST /api/validate?file=PATH  validate a pipeline without saving (PATH locates function code)
+//!   GET  /api/function?file=PATH&source=REL   a function block's code file: path, ports, problems
+//!   POST /api/function            {"action": "create"|"edit", "file", "source", "id"}: write the
+//!                                 starting template if the file is missing, or open it in VS Code
 //!   GET  /api/chart?file=PATH     Mermaid flowchart of a saved pipeline
 //!   GET  /api/skills              skill names available to agent blocks
 //!   GET  /api/library             saved blocks: [{"name", "pipeline"}], each a fragment of blocks and lines
-//!   PUT  /api/library/NAME        save a fragment under NAME (letters, digits, - and _)
+//!   PUT  /api/library/NAME?file=PATH   save a fragment under NAME (letters, digits, - and _), with
+//!                                 the code of its function blocks, as a self-contained package
+//!   POST /api/library/NAME/insert {"file", "taken"}: a copy for that pipeline, with fresh ids and
+//!                                 its own code files written next to it
 //!   DELETE /api/library/NAME      remove it
 //!   POST /api/runs                start a run: {"issue": 7, "repo": "/path", "file": "PATH"}
 //!
@@ -28,7 +34,7 @@ use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
-use pipeline::{chart, validate, Pipeline};
+use pipeline::{chart, function, validate, Kind, Pipeline, Port};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -187,6 +193,20 @@ fn resolve(app: &App, file: &Option<String>) -> Result<PathBuf, ApiError> {
     Ok(if path.is_absolute() { path.to_path_buf() } else { folder(app).join(path) })
 }
 
+fn base_of(pipeline: &Path) -> PathBuf {
+    match pipeline.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// Every problem with a pipeline. `file` is where it is saved, which locates function code.
+fn check(p: &Pipeline, file: Option<&Path>) -> Vec<String> {
+    let mut errors = validate(p);
+    errors.extend(function::check(p, file.map(base_of).as_deref()));
+    errors
+}
+
 fn load(path: &Path) -> Result<Pipeline, ApiError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| (StatusCode::NOT_FOUND, format!("cannot read {}: {e}", path.display())))?;
@@ -273,8 +293,9 @@ async fn get_pipeline(
     State(app): State<Shared>,
     Query(q): Query<FileQuery>,
 ) -> Result<Json<Loaded>, ApiError> {
-    let pipeline = load(&resolve(&app, &q.file)?)?;
-    let errors = validate(&pipeline);
+    let file = resolve(&app, &q.file)?;
+    let pipeline = load(&file)?;
+    let errors = check(&pipeline, Some(&file));
     Ok(Json(Loaded { pipeline, errors }))
 }
 
@@ -283,12 +304,111 @@ async fn put_pipeline(
     Query(q): Query<FileQuery>,
     Json(p): Json<Pipeline>,
 ) -> Result<Json<Checked>, ApiError> {
-    std::fs::write(resolve(&app, &q.file)?, p.to_toml()).map_err(bad)?;
-    Ok(Json(Checked { errors: validate(&p) }))
+    let file = resolve(&app, &q.file)?;
+    std::fs::write(&file, p.to_toml()).map_err(bad)?;
+    Ok(Json(Checked { errors: check(&p, Some(&file)) }))
 }
 
-async fn post_validate(Json(p): Json<Pipeline>) -> Json<Checked> {
-    Json(Checked { errors: validate(&p) })
+async fn post_validate(
+    State(app): State<Shared>,
+    Query(q): Query<FileQuery>,
+    Json(p): Json<Pipeline>,
+) -> Result<Json<Checked>, ApiError> {
+    let file = match &q.file {
+        Some(_) => Some(resolve(&app, &q.file)?),
+        None => None,
+    };
+    Ok(Json(Checked { errors: check(&p, file.as_deref()) }))
+}
+
+#[derive(Deserialize)]
+struct FunctionQuery {
+    file: Option<String>,
+    source: String,
+}
+
+#[derive(Deserialize)]
+struct FunctionRequest {
+    action: String,
+    file: Option<String>,
+    source: String,
+    id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FunctionInfo {
+    path: String,
+    exists: bool,
+    /// The ports the code asks for. Empty when the file is missing or cannot be read as a function.
+    ports: Vec<Port>,
+    problem: Option<String>,
+}
+
+/// The code file of a function block: a relative `.rs` path below the pipeline file's folder.
+fn function_file(app: &App, file: &Option<String>, source: &str) -> Result<PathBuf, ApiError> {
+    let rel = Path::new(source);
+    let inside = rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !inside || rel.extension().is_none_or(|e| e != "rs") {
+        return Err(bad(format!(
+            "\"{source}\" is not a valid code file: use a relative path ending in .rs"
+        )));
+    }
+    let pipeline = resolve(app, file)?;
+    Ok(base_of(&pipeline).join(rel))
+}
+
+fn describe(path: &Path) -> FunctionInfo {
+    let read = std::fs::read_to_string(path);
+    let sig = match &read {
+        Ok(src) => function::signature(src),
+        Err(_) => Err("the code file does not exist yet".to_string()),
+    };
+    FunctionInfo {
+        path: path.display().to_string(),
+        exists: read.is_ok(),
+        ports: sig.as_ref().map(function::ports).unwrap_or_default(),
+        problem: sig.err(),
+    }
+}
+
+async fn get_function(
+    State(app): State<Shared>,
+    Query(q): Query<FunctionQuery>,
+) -> Result<Json<FunctionInfo>, ApiError> {
+    Ok(Json(describe(&function_file(&app, &q.file, &q.source)?)))
+}
+
+async fn post_function(
+    State(app): State<Shared>,
+    Json(req): Json<FunctionRequest>,
+) -> Result<Json<FunctionInfo>, ApiError> {
+    let path = function_file(&app, &req.file, &req.source)?;
+    if !path.exists() {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(bad)?;
+        }
+        let id = req.id.as_deref().unwrap_or("function");
+        std::fs::write(&path, function::template(id)).map_err(bad)?;
+    }
+    match req.action.as_str() {
+        "create" => {}
+        "edit" => {
+            let editor = std::env::var("SW_PIPELINE_EDITOR").unwrap_or_else(|_| "code".into());
+            let started = std::process::Command::new(&editor)
+                .arg(&path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Err(e) = started {
+                return Err(bad(format!(
+                    "cannot start \"{editor}\": {e}. The file is {}",
+                    path.display()
+                )));
+            }
+        }
+        other => return Err(bad(format!("unknown action \"{other}\""))),
+    }
+    Ok(Json(describe(&path)))
 }
 
 async fn get_chart(
@@ -316,14 +436,40 @@ struct Saved {
     pipeline: Pipeline,
 }
 
-/// The file of a library entry. Names are plain, so an entry cannot land outside the library.
-fn library_file(app: &App, name: &str) -> Result<PathBuf, ApiError> {
+#[derive(Deserialize)]
+struct InsertRequest {
+    /// The pipeline file the copy goes into. Function code is written next to it.
+    file: Option<String>,
+    /// Block ids already used in that pipeline.
+    #[serde(default)]
+    taken: Vec<String>,
+}
+
+const ENTRY: &str = "block.toml";
+
+/// The folder of a library entry. Names are plain, so an entry cannot land outside the library.
+fn library_dir(app: &App, name: &str) -> Result<PathBuf, ApiError> {
     let plain = !name.is_empty()
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
     if !plain {
         return Err(bad(format!("\"{name}\" is not a valid name: use letters, digits, - and _")));
     }
-    Ok(app.library.join(format!("{name}.toml")))
+    Ok(app.library.join(name))
+}
+
+/// A relative path that stays inside the folder it is joined to.
+fn inside(rel: &str) -> Result<&Path, ApiError> {
+    let path = Path::new(rel);
+    let ok = !rel.is_empty() && path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if ok {
+        Ok(path)
+    } else {
+        Err(bad(format!("\"{rel}\" is not a relative path inside the folder")))
+    }
+}
+
+fn read_entry(dir: &Path) -> Result<Pipeline, ApiError> {
+    load(&dir.join(ENTRY))
 }
 
 async fn get_library(State(app): State<Shared>) -> Json<Vec<Saved>> {
@@ -332,12 +478,8 @@ async fn get_library(State(app): State<Shared>) -> Json<Vec<Saved>> {
         .flatten()
         .flatten()
         .filter_map(|e| {
-            let path = e.path();
-            let name = path.file_stem()?.to_string_lossy().into_owned();
-            if path.extension()? != "toml" {
-                return None;
-            }
-            let pipeline = Pipeline::from_toml(&std::fs::read_to_string(&path).ok()?).ok()?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let pipeline = read_entry(&e.path()).ok()?;
             Some(Saved { name, pipeline })
         })
         .collect();
@@ -345,25 +487,119 @@ async fn get_library(State(app): State<Shared>) -> Json<Vec<Saved>> {
     Json(saved)
 }
 
+/// Saves blocks as a self-contained package: `NAME/block.toml` plus the code of every function
+/// block under `NAME/functions/`. The entry does not refer to any pipeline afterwards.
 async fn put_library(
     State(app): State<Shared>,
     UrlPath(name): UrlPath<String>,
-    Json(p): Json<Pipeline>,
+    Query(q): Query<FileQuery>,
+    Json(mut p): Json<Pipeline>,
 ) -> Result<StatusCode, ApiError> {
-    let file = library_file(&app, &name)?;
+    let dir = library_dir(&app, &name)?;
     if p.blocks.is_empty() {
         return Err(bad("nothing to save: the selection has no blocks"));
     }
+    let mut code: Vec<(String, String)> = Vec::new();
+    for b in p.blocks.iter_mut().filter(|b| b.kind == Kind::Function) {
+        let Some(_) = &q.file else {
+            return Err(bad(format!(
+                "{}: save the pipeline first, so the block's code file can be found",
+                b.id
+            )));
+        };
+        let from = base_of(&resolve(&app, &q.file)?).join(inside(&b.source)?);
+        let text = std::fs::read_to_string(&from)
+            .map_err(|e| bad(format!("{}: cannot read its code {}: {e}", b.id, from.display())))?;
+        b.source = format!("functions/{}.rs", b.id);
+        code.push((b.source.clone(), text));
+    }
+
     std::fs::create_dir_all(&app.library).map_err(bad)?;
-    std::fs::write(file, p.to_toml()).map_err(bad)?;
+    let staging = app.library.join(format!(".{name}.saving"));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(staging.join("functions")).map_err(bad)?;
+    for (rel, text) in &code {
+        std::fs::write(staging.join(rel), text).map_err(bad)?;
+    }
+    std::fs::write(staging.join(ENTRY), p.to_toml()).map_err(bad)?;
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(bad)?;
+    }
+    std::fs::rename(&staging, &dir).map_err(bad)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Makes a copy of a library entry for a pipeline: fresh block ids, and for each function block
+/// a new code file of its own next to that pipeline. Returns the blocks and lines to add.
+async fn insert_library(
+    State(app): State<Shared>,
+    UrlPath(name): UrlPath<String>,
+    Json(req): Json<InsertRequest>,
+) -> Result<Json<Pipeline>, ApiError> {
+    let dir = library_dir(&app, &name)?;
+    let entry = read_entry(&dir)?;
+    let mut taken: std::collections::HashSet<String> = req.taken.into_iter().collect();
+    let mut ids: HashMap<String, String> = HashMap::new();
+    for b in &entry.blocks {
+        let mut id = b.id.clone();
+        let mut i = 2;
+        while taken.contains(&id) {
+            id = format!("{}-{i}", b.id);
+            i += 1;
+        }
+        taken.insert(id.clone());
+        ids.insert(b.id.clone(), id);
+    }
+
+    let mut out = entry.clone();
+    let mut written: Vec<PathBuf> = Vec::new();
+    for b in out.blocks.iter_mut() {
+        let id = ids[&b.id].clone();
+        if b.kind == Kind::Function {
+            let Some(_) = &req.file else {
+                return Err(bad("save the pipeline first: the block's code needs a folder to go in"));
+            };
+            let text = std::fs::read_to_string(dir.join(inside(&b.source)?)).map_err(|e| {
+                bad(format!("library entry \"{name}\" is missing the code of {}: {e}", b.id))
+            })?;
+            let base = base_of(&resolve(&app, &req.file)?);
+            let mut rel = format!("functions/{id}.rs");
+            let mut i = 2;
+            while base.join(&rel).exists() {
+                rel = format!("functions/{id}-{i}.rs");
+                i += 1;
+            }
+            let to = base.join(&rel);
+            std::fs::create_dir_all(to.parent().expect("has a folder")).map_err(bad)?;
+            if let Err(e) = std::fs::write(&to, text) {
+                for f in &written {
+                    let _ = std::fs::remove_file(f);
+                }
+                return Err(bad(format!("cannot write {}: {e}", to.display())));
+            }
+            written.push(to);
+            b.source = rel;
+        }
+        b.id = id;
+    }
+    let rename = |end: &str| -> String {
+        match end.split_once('.') {
+            Some((b, port)) => format!("{}.{port}", ids.get(b).map_or(b, String::as_str)),
+            None => end.to_string(),
+        }
+    };
+    for l in out.lines.iter_mut() {
+        l.from = rename(&l.from);
+        l.to = rename(&l.to);
+    }
+    Ok(Json(out))
 }
 
 async fn delete_library(
     State(app): State<Shared>,
     UrlPath(name): UrlPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    std::fs::remove_file(library_file(&app, &name)?)
+    std::fs::remove_dir_all(library_dir(&app, &name)?)
         .map_err(|e| (StatusCode::NOT_FOUND, format!("cannot remove \"{name}\": {e}")))?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -378,7 +614,7 @@ async fn start_run(
     Json(req): Json<RunRequest>,
 ) -> Result<Json<Started>, ApiError> {
     let file = resolve(&app, &req.file)?;
-    let errors = validate(&load(&file)?);
+    let errors = check(&load(&file)?, Some(&file));
     if !errors.is_empty() {
         return Err(bad(format!("pipeline is not valid: {}", errors.join("; "))));
     }
@@ -474,10 +710,12 @@ pub async fn start(opts: Options) -> std::io::Result<(SocketAddr, JoinHandle<()>
         .route("/api/fs", get(list_dir))
         .route("/api/pipeline", get(get_pipeline).put(put_pipeline))
         .route("/api/validate", post(post_validate))
+        .route("/api/function", get(get_function).post(post_function))
         .route("/api/chart", get(get_chart))
         .route("/api/skills", get(get_skills))
         .route("/api/library", get(get_library))
         .route("/api/library/:name", put(put_library).delete(delete_library))
+        .route("/api/library/:name/insert", post(insert_library))
         .route("/api/runs", post(start_run))
         .route("/api/runs/:id/events", get(run_events))
         .layer(middleware::from_fn(local_only))

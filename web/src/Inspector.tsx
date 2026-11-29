@@ -1,18 +1,46 @@
 import { useState } from "react";
+import { api } from "./api";
 import { ROLE_BUDGET, estTokens, type Block, type Dir, type PortType } from "./types";
 
 interface Props {
   block: Block;
   skills: string[];
+  /** Where the pipeline is saved, or null. Function blocks find their code relative to it. */
+  file: string | null;
+  notify: (message: string) => void;
   onChange: (b: Block) => void;
   onRename: (oldId: string, newId: string) => void;
   onDelete: () => void;
 }
 
-export function Inspector({ block: b, skills, onChange, onRename, onDelete }: Props) {
+export function Inspector({ block: b, skills, file, notify, onChange, onRename, onDelete }: Props) {
   const [id, setId] = useState(b.id);
   const [port, setPort] = useState({ name: "", dir: "in" as Dir, type: "context" as PortType });
   const set = (patch: Partial<Block>) => onChange({ ...b, ...patch });
+  const source = b.source ?? "";
+
+  const editCode = async () => {
+    if (!file) return;
+    try {
+      const info = await api.fnAction("edit", file, source, b.id);
+      notify(`Opened ${info.path} in VS Code`);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
+  const syncPorts = async () => {
+    if (!file) return;
+    try {
+      const info = await api.fn(file, source);
+      if (info.problem) return notify(`${source}: ${info.problem}`);
+      onChange({ ...b, ports: info.ports });
+      notify(`Ports of ${b.id} updated from ${source}`);
+    } catch (e) {
+      notify((e as Error).message);
+    }
+  };
+
   const roleTokens = estTokens(`Job role: ${b.role ?? ""}\nYour input context is on stdin.`);
 
   return (
@@ -73,6 +101,26 @@ export function Inspector({ block: b, skills, onChange, onRename, onDelete }: Pr
             value={(b.command ?? []).join(" ")}
             onChange={(e) => set({ command: e.target.value.split(" ").filter(Boolean) })}
           />
+        </>
+      )}
+
+      {b.kind === "function" && (
+        <>
+          <label htmlFor="block-source">Code file (Rust, relative to the pipeline file)</label>
+          <input id="block-source" value={source} onChange={(e) => set({ source: e.target.value })} />
+          <div className="row fn-actions">
+            <button id="fn-edit" disabled={!file || !source} onClick={editCode}>
+              Edit in VS Code
+            </button>
+            <button id="fn-sync" disabled={!file || !source} onClick={syncPorts}>
+              Update ports from code
+            </button>
+          </div>
+          <p className="muted note">
+            {file
+              ? "The arguments of `pub fn run` are the inputs. Its return value gives the outputs."
+              : "Save the pipeline first, so the code file has a folder to live in."}
+          </p>
         </>
       )}
 

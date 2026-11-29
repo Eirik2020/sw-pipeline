@@ -23,6 +23,7 @@ const nodeTypes = { block: BlockNode };
 type Dialog =
   | { kind: "open" }
   | { kind: "saveas" }
+  | { kind: "new" }
   | { kind: "discard"; what: string; then: () => void }
   | { kind: "savelib"; name: string; taken: string[] }
   | { kind: "library"; items: { name: string; pipeline: Pipeline }[] };
@@ -103,6 +104,8 @@ export function App() {
   const [file, setFile] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [native, setNative] = useState(false);
+  // Bumped when files outside the editor may have changed, to check function code again.
+  const [recheck, setRecheck] = useState(0);
   const rf = useRef<ReactFlowInstance<BlockNodeType, Edge> | null>(null);
   const logRef = useRef<HTMLPreElement>(null);
 
@@ -161,10 +164,16 @@ export function App() {
   useEffect(() => {
     if (status === "Loading…") return;
     const t = setTimeout(() => {
-      api.validate(pipeline).then((r) => setErrors(r.errors)).catch(() => {});
+      api.validate(pipeline, file).then((r) => setErrors(r.errors)).catch(() => {});
     }, 300);
     return () => clearTimeout(t);
-  }, [pipeline, status]);
+  }, [pipeline, status, file, recheck]);
+
+  useEffect(() => {
+    const onFocus = () => setRecheck((n) => n + 1);
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
 
   useEffect(() => {
     logRef.current?.scrollTo(0, logRef.current.scrollHeight);
@@ -262,8 +271,19 @@ export function App() {
       ...(kind === "agent" ? { role: "", skills: [] } : {}),
       ...(kind === "step" ? { command: [] } : {}),
       ...(kind === "service" ? { tools: [] } : {}),
+      ...(kind === "function" ? { source: `functions/${kind}-${i}.rs` } : {}),
     };
-    setNodes((ns) => [...ns, toNode(b)]);
+    if (kind === "function" && file) {
+      // Start the block with a working code file, so it can be wired and run straight away.
+      api
+        .fnAction("create", file, b.source!, b.id)
+        .then(() => {
+          setStatus(`Created ${b.source}`);
+          setRecheck((n) => n + 1);
+        })
+        .catch((e) => setStatus(`Could not create ${b.source}: ${e.message}`));
+    }
+    setNodes((ns) => [...ns.map((n) => ({ ...n, selected: false })), { ...toNode(b), selected: true }]);
     setSelected(b.id);
     setDirty(true);
   };
@@ -294,7 +314,7 @@ export function App() {
 
   const saveToLibrary = async (name: string) => {
     try {
-      await api.saveToLibrary(name, fragment());
+      await api.saveToLibrary(name, fragment(), file);
       setDialog(null);
       setStatus(`Saved "${name}" to the library`);
     } catch (e) {
@@ -319,15 +339,15 @@ export function App() {
     }
   };
 
-  /** Inserts a copy of a library fragment: fresh ids, placed in the middle of the view. */
-  const insert = (name: string, frag: Pipeline) => {
-    const taken = new Set(nodes.map((n) => n.id));
-    const ids = new Map<string, string>();
-    for (const b of frag.block) {
-      let id = b.id;
-      for (let i = 2; taken.has(id); i++) id = `${b.id}-${i}`;
-      taken.add(id);
-      ids.set(b.id, id);
+  /** Inserts a copy of a library entry, placed in the middle of the view. The backend gives it
+   *  fresh ids and writes its own copy of any function code next to the pipeline. */
+  const insert = async (name: string) => {
+    let frag: Pipeline;
+    try {
+      frag = await api.insertFromLibrary(name, file, nodes.map((n) => n.id));
+    } catch (e) {
+      setStatus(`Could not insert "${name}": ${(e as Error).message}`);
+      return;
     }
     const box = document.querySelector(".canvas")?.getBoundingClientRect();
     const centre = rf.current?.screenToFlowPosition({
@@ -337,11 +357,7 @@ export function App() {
     const snap = (v: number) => Math.round(v / GRID) * GRID;
     const dx = snap(centre.x) - Math.min(...frag.block.map((b) => b.x));
     const dy = snap(centre.y) - Math.min(...frag.block.map((b) => b.y));
-    const added = frag.block.map((b) => ({ ...b, id: ids.get(b.id)!, x: b.x + dx, y: b.y + dy }));
-    const end = (e: string) => {
-      const [b, port] = e.split(".");
-      return `${ids.get(b)}.${port}`;
-    };
+    const added = frag.block.map((b) => ({ ...b, x: b.x + dx, y: b.y + dy }));
     const all = [...blocks, ...added];
     setNodes((ns) => [
       ...ns.map((n) => ({ ...n, selected: false })),
@@ -349,11 +365,12 @@ export function App() {
     ]);
     setEdges((es) => [
       ...es.map((e) => ({ ...e, selected: false })),
-      ...frag.line.map((l) => toEdge(all, { from: end(l.from), to: end(l.to) })),
+      ...frag.line.map((l) => toEdge(all, l)),
     ]);
     setSelected(added.length === 1 ? added[0].id : null);
     setDirty(true);
     setDialog(null);
+    setRecheck((n) => n + 1);
     setStatus(`Inserted "${name}" from the library`);
   };
 
@@ -378,9 +395,9 @@ export function App() {
   };
 
   /** Asks the backend for a system file dialog. Used when the editor runs as a desktop program. */
-  const pickNative = async (mode: "open" | "save"): Promise<string | null> => {
+  const pickNative = async (mode: "open" | "save", name?: string): Promise<string | null> => {
     try {
-      const r = await api.dialog(mode, file ? dirOf(file) : undefined, file ? base(file) : undefined);
+      const r = await api.dialog(mode, file ? dirOf(file) : undefined, name ?? (file ? base(file) : undefined));
       return r.path;
     } catch (e) {
       setStatus(`The file dialog failed: ${(e as Error).message}`);
@@ -402,14 +419,24 @@ export function App() {
     else then();
   };
 
+  /** Writes an empty pipeline to `path` and opens it, so a new pipeline is saved from the start. */
+  const createAt = async (path: string) => {
+    try {
+      await api.save(path, { block: [], line: [] });
+    } catch (e) {
+      setStatus(`Could not create ${path}: ${(e as Error).message}`);
+      return;
+    }
+    setDialog(null);
+    if (await openFile(path)) setStatus(`Created ${base(path)}`);
+  };
+
   const newFile = () =>
-    guarded("start a new pipeline", () => {
-      show({ block: [], line: [] });
-      setFile(null);
-      setSelected(null);
-      setDirty(false);
+    guarded("start a new pipeline", async () => {
+      if (!native) return setDialog({ kind: "new" });
       setDialog(null);
-      setStatus("New pipeline, not saved yet");
+      const path = await pickNative("save", "pipeline.toml");
+      if (path) await createAt(path);
     });
 
   const open = () =>
@@ -426,10 +453,6 @@ export function App() {
       nodes: nodes.filter((n) => n.selected),
       edges: edges.filter((e) => e.selected),
     });
-
-  useEffect(() => {
-    if (dirty) setStatus("Edited");
-  }, [dirty]);
 
   useEffect(() => {
     document.title = `${file ? base(file) : "untitled"}${dirty ? " *" : ""} - sw-pipeline`;
@@ -529,7 +552,7 @@ export function App() {
           </section>
           <section className="strip-section">
             <div className="strip-tools" role="group" aria-label="Add block">
-              {(["agent", "step", "service", "start", "pass", "fail"] as Kind[]).map((k) => (
+              {(["agent", "step", "function", "service", "start", "pass", "fail"] as Kind[]).map((k) => (
                 <button key={k} className="tool" onClick={() => add(k)} aria-label={`Add ${k} block`}>
                   <span className={`tool-icon mini kind-${k}`} />+ {k}
                 </button>
@@ -624,6 +647,8 @@ export function App() {
               key={current.id}
               block={current}
               skills={skills}
+              file={file}
+              notify={setStatus}
               onChange={updateBlock}
               onRename={rename}
               onDelete={() => remove(current.id)}
@@ -705,7 +730,7 @@ export function App() {
                 <ul className="files">
                   {dialog.items.map((item) => (
                     <li key={item.name} className="lib-item">
-                      <button className="file" onClick={() => insert(item.name, item.pipeline)}>
+                      <button className="file" onClick={() => insert(item.name)}>
                         {item.name}
                         <span className="muted">
                           {" "}
@@ -734,16 +759,19 @@ export function App() {
                 </div>
               </>
             )}
-            {(dialog.kind === "open" || dialog.kind === "saveas") && (
+            {(dialog.kind === "open" || dialog.kind === "saveas" || dialog.kind === "new") && (
               <FileDialog
                 mode={dialog.kind === "open" ? "open" : "save"}
+                title={dialog.kind === "new" ? "New pipeline" : undefined}
                 dir={file ? dirOf(file) : undefined}
-                name={file ? base(file) : ""}
+                name={dialog.kind === "new" ? "" : file ? base(file) : ""}
                 current={file}
                 onPick={(path) => {
                   if (dialog.kind === "open") {
                     setDialog(null);
                     openFile(path);
+                  } else if (dialog.kind === "new") {
+                    createAt(path);
                   } else {
                     saveTo(path);
                   }

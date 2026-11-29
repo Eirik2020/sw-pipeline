@@ -52,7 +52,9 @@ export function BlockNode({ data, selected }: NodeProps<BlockNodeType>) {
         ? (b.command ?? []).join(" ")
         : b.kind === "service"
           ? (b.tools ?? []).join(", ")
-          : "";
+          : b.kind === "function"
+            ? (b.source ?? "").split("/").pop() || "no code file"
+            : "";
   const tip = b.kind === "agent" ? b.role : detail;
   const nameLeft = count(b, Position.Bottom) > 0;
   return (

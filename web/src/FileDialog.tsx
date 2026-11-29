@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type Listing } from "./api";
 
 interface Props {
   mode: "open" | "save";
+  /** Heading. Defaults to "Open pipeline" or "Save pipeline as". */
+  title?: string;
   /** Folder to start in. Without it, the server's startup folder. */
   dir?: string;
   /** File name suggested in save mode. */
@@ -23,19 +25,28 @@ function withExtension(name: string): string {
 }
 
 /** Open and Save-as dialog: browses folders on the machine the server runs on. */
-export function FileDialog({ mode, dir, name, current, onPick, onCancel }: Props) {
+export function FileDialog({ mode, title, dir, name, current, onPick, onCancel }: Props) {
   const [listing, setListing] = useState<Listing | null>(null);
   const [path, setPath] = useState(dir ?? "");
   const [file, setFile] = useState(name ?? "");
   const [error, setError] = useState("");
 
+  // Only the latest folder request may update the dialog, so a slow earlier one cannot win.
+  const latest = useRef(0);
+  // True while the user has typed in the folder field since the last request, so an answer that
+  // arrives meanwhile does not overwrite what they typed.
+  const typed = useRef(false);
   const go = useCallback(async (to?: string) => {
+    const request = ++latest.current;
+    typed.current = false;
     try {
       const l = await api.fs(to);
+      if (request !== latest.current) return;
       setListing(l);
-      setPath(l.dir);
+      if (!typed.current) setPath(l.dir);
       setError("");
     } catch (e) {
+      if (request !== latest.current) return;
       setError((e as Error).message);
     }
   }, []);
@@ -55,7 +66,7 @@ export function FileDialog({ mode, dir, name, current, onPick, onCancel }: Props
         if (mode === "save" && listing && target) onPick(join(listing.dir, target));
       }}
     >
-      <h3>{mode === "open" ? "Open pipeline" : "Save pipeline as"}</h3>
+      <h3>{title ?? (mode === "open" ? "Open pipeline" : "Save pipeline as")}</h3>
       <div className="row">
         <button
           type="button"
@@ -70,7 +81,10 @@ export function FileDialog({ mode, dir, name, current, onPick, onCancel }: Props
           id="fs-path"
           aria-label="Folder"
           value={path}
-          onChange={(e) => setPath(e.target.value)}
+          onChange={(e) => {
+            typed.current = true;
+            setPath(e.target.value);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();

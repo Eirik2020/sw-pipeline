@@ -57,6 +57,17 @@ pub fn validate(p: &Pipeline) -> Vec<String> {
                 need(&mut errs, has(Dir::Out, PortType::Context) == 1, "needs one context output");
                 need(&mut errs, has(Dir::Out, PortType::Error) == 1, "needs one fail output");
             }
+            Kind::Function => {
+                need(&mut errs, !b.source.trim().is_empty(), "needs a code file");
+                need(&mut errs, has(Dir::In, PortType::Context) >= 1, "needs a context input");
+                need(&mut errs, has(Dir::Out, PortType::Context) >= 1, "needs a context output");
+                need(&mut errs, has(Dir::Out, PortType::Error) == 1, "needs one fail output");
+                need(
+                    &mut errs,
+                    has(Dir::In, PortType::Transaction) + has(Dir::Out, PortType::Transaction) == 0,
+                    "takes no transaction ports",
+                );
+            }
             Kind::Service => {
                 need(&mut errs, !b.tools.is_empty(), "needs at least one tool");
                 need(&mut errs, has(Dir::In, PortType::Transaction) == 1, "needs one transaction input");

@@ -17,15 +17,38 @@ See [docs/design.md](docs/design.md) for the decisions behind it.
 | `crates/desktop` | `sw-pipeline`: a window around the web editor, plus system file dialogs. Optional: not built by a plain `cargo build`. |
 | `web/` | React Flow editor. It talks only to the server's API, so it can be replaced. |
 | `skills/` | Skills that agent blocks load. |
-| `library/` | Saved blocks for reuse, written by the editor. |
+| `library/` | Saved blocks for reuse, one package folder per entry, written by the editor. |
 
 ## Model
 
-- **Blocks:** `start`, `step` (a command), `agent` (job role + skills), `service` (grants tools), `pass`, `fail`.
+- **Blocks:** `start`, `step` (a command), `agent` (job role + skills), `function` (Rust code), `service` (grants tools), `pass`, `fail`.
 - **Ports:** name + direction (`in`/`out`) + type: `context` (data), `error` (failure) or `transaction` (request/response).
 - **Lines** run from an `out` port to an `in` port of the same type.
 - **An agent's tools** are exactly the tools of the services its transaction ports are wired to.
 - **A valid pipeline** has one start, a pass and a fail. Every port is wired, the types match, a transaction has one responder, and pass is reachable from start.
+
+## Function blocks
+
+A function block runs a Rust function, and the function's signature is the block's interface, like a MATLAB Function block in Simulink. The code lives in a `.rs` file next to the pipeline file (by default `functions/<block>.rs`):
+
+```rust
+pub struct Out {
+    pub title: String,
+    pub body: String,
+}
+
+pub fn run(issue: &str, research: &str) -> Result<Out, String> {
+    let (title, body) = issue.split_once('\n').ok_or("the issue has no body")?;
+    Ok(Out { title: title.to_string(), body: format!("{body}\n{research}") })
+}
+```
+
+- Each argument of `run` is a context input port of the same name. Arguments are `&str`.
+- `Result<String, String>` gives one output port named `out`. `Result<Out, String>` gives one output port per field of `struct Out`.
+- `Err(message)` goes down the block's `fail` line.
+- In the editor, "Edit in VS Code" opens the file (it runs `code`, or the command in `SW_PIPELINE_EDITOR`), and "Update ports from code" sets the block's ports from the signature. A pipeline whose ports do not match the code is not valid.
+- The file is compiled with `rustc` on first use and again when it changes, so `rustc` must be on the `PATH` where the pipeline runs. Only the standard library is available.
+- The function runs in the target repository's folder, with `ISSUE2PR_ISSUE` and `ISSUE2PR_BRANCH` in its environment.
 
 ## Use
 
@@ -62,9 +85,11 @@ Start it on another pipeline file:
 ./run.sh ~/pipelines/my-flow.toml
 ```
 
-New, Open, Save and Save as work like in any desktop program: Open and Save as use the system file dialogs, and a pipeline can live in any folder as a `.toml` file. The window title shows the open file. Select a block or a line and press Delete or Backspace to remove it. Ctrl+S saves.
+New asks where to save the new pipeline and creates the file straight away, so a pipeline always has a file. New, Open, Save and Save as work like in any desktop program: Open and Save as use the system file dialogs, and a pipeline can live in any folder as a `.toml` file. The window title shows the open file. Select a block or a line and press Delete or Backspace to remove it. Ctrl+S saves.
 
-To reuse blocks, select one or more (Ctrl+click adds to the selection) and press "To library". The blocks, and the lines between them, are saved under a name in the `library/` folder as a `.toml` file. "Saved" in the toolstrip inserts a copy into whatever pipeline is open. The copy is independent: editing it does not change the library entry.
+To reuse blocks, select one or more (Ctrl+click adds to the selection) and press "To library". They are saved under a name as a self-contained package, `library/NAME/`: `block.toml` holds the blocks and the lines between them, and `functions/` holds a copy of the code of every function block. The entry does not depend on the pipeline it came from, so that pipeline and its code files can change or be deleted.
+
+"Saved" in the toolstrip inserts a copy into the pipeline that is open. Each copy is independent: it gets fresh ids, and each function block in it gets its own code file next to that pipeline (`functions/<block>.rs`). Editing a copy changes neither the library entry nor other copies. A pipeline must be saved before function blocks can be saved from it or inserted into it, so their code has a folder.
 
 Editor in a browser tab instead, with no extra packages. The file dialogs are then drawn in the page, and browse the folders of the machine the server runs on:
 ```
