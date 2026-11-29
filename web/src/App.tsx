@@ -282,7 +282,7 @@ export function App() {
         })
         .catch((e) => setStatus(`Could not create ${b.source}: ${e.message}`));
     }
-    setNodes((ns) => [...ns, toNode(b)]);
+    setNodes((ns) => [...ns.map((n) => ({ ...n, selected: false })), { ...toNode(b), selected: true }]);
     setSelected(b.id);
     setDirty(true);
   };
@@ -313,7 +313,7 @@ export function App() {
 
   const saveToLibrary = async (name: string) => {
     try {
-      await api.saveToLibrary(name, fragment());
+      await api.saveToLibrary(name, fragment(), file);
       setDialog(null);
       setStatus(`Saved "${name}" to the library`);
     } catch (e) {
@@ -338,15 +338,15 @@ export function App() {
     }
   };
 
-  /** Inserts a copy of a library fragment: fresh ids, placed in the middle of the view. */
-  const insert = (name: string, frag: Pipeline) => {
-    const taken = new Set(nodes.map((n) => n.id));
-    const ids = new Map<string, string>();
-    for (const b of frag.block) {
-      let id = b.id;
-      for (let i = 2; taken.has(id); i++) id = `${b.id}-${i}`;
-      taken.add(id);
-      ids.set(b.id, id);
+  /** Inserts a copy of a library entry, placed in the middle of the view. The backend gives it
+   *  fresh ids and writes its own copy of any function code next to the pipeline. */
+  const insert = async (name: string) => {
+    let frag: Pipeline;
+    try {
+      frag = await api.insertFromLibrary(name, file, nodes.map((n) => n.id));
+    } catch (e) {
+      setStatus(`Could not insert "${name}": ${(e as Error).message}`);
+      return;
     }
     const box = document.querySelector(".canvas")?.getBoundingClientRect();
     const centre = rf.current?.screenToFlowPosition({
@@ -356,11 +356,7 @@ export function App() {
     const snap = (v: number) => Math.round(v / GRID) * GRID;
     const dx = snap(centre.x) - Math.min(...frag.block.map((b) => b.x));
     const dy = snap(centre.y) - Math.min(...frag.block.map((b) => b.y));
-    const added = frag.block.map((b) => ({ ...b, id: ids.get(b.id)!, x: b.x + dx, y: b.y + dy }));
-    const end = (e: string) => {
-      const [b, port] = e.split(".");
-      return `${ids.get(b)}.${port}`;
-    };
+    const added = frag.block.map((b) => ({ ...b, x: b.x + dx, y: b.y + dy }));
     const all = [...blocks, ...added];
     setNodes((ns) => [
       ...ns.map((n) => ({ ...n, selected: false })),
@@ -368,11 +364,12 @@ export function App() {
     ]);
     setEdges((es) => [
       ...es.map((e) => ({ ...e, selected: false })),
-      ...frag.line.map((l) => toEdge(all, { from: end(l.from), to: end(l.to) })),
+      ...frag.line.map((l) => toEdge(all, l)),
     ]);
     setSelected(added.length === 1 ? added[0].id : null);
     setDirty(true);
     setDialog(null);
+    setRecheck((n) => n + 1);
     setStatus(`Inserted "${name}" from the library`);
   };
 
@@ -445,10 +442,6 @@ export function App() {
       nodes: nodes.filter((n) => n.selected),
       edges: edges.filter((e) => e.selected),
     });
-
-  useEffect(() => {
-    if (dirty) setStatus("Edited");
-  }, [dirty]);
 
   useEffect(() => {
     document.title = `${file ? base(file) : "untitled"}${dirty ? " *" : ""} - sw-pipeline`;
@@ -726,7 +719,7 @@ export function App() {
                 <ul className="files">
                   {dialog.items.map((item) => (
                     <li key={item.name} className="lib-item">
-                      <button className="file" onClick={() => insert(item.name, item.pipeline)}>
+                      <button className="file" onClick={() => insert(item.name)}>
                         {item.name}
                         <span className="muted">
                           {" "}

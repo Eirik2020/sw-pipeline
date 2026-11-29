@@ -1,6 +1,6 @@
 // Browser smoke test of the editor against a running sw-server.
 // Start sw-server on a scratch folder that holds issue2pr.toml and an empty folder sub/, and pass that
-// folder as SMOKE_DIR. Pass an empty scratch folder as --library, and set SW_PIPELINE_EDITOR=true
+// folder as SMOKE_DIR. Pass an empty scratch folder as --library and as SMOKE_LIB, and set SW_PIPELINE_EDITOR=true
 // so that "Edit in VS Code" starts a harmless command. The test writes sub/copy.toml and functions/.
 // Usage: SMOKE_URL=http://127.0.0.1:8787 SMOKE_SHOT=editor.png node smoke.cjs
 const { chromium } = require("playwright");
@@ -108,7 +108,52 @@ function check(ok, what) {
   await page.click("#fn-edit");
   await page.waitForSelector("text=in VS Code");
   check(true, "Edit in VS Code starts the editor on the code file");
+
+  const lib = process.env.SMOKE_LIB;
+  await page.click("#lib-save");
+  await page.fill("#lib-name", "fnlib");
+  await page.click("#lib-confirm");
+  await page.waitForSelector('text=Saved "fnlib" to the library');
+  check(
+    fs.readFileSync(`${lib}/fnlib/functions/function-1.rs`, "utf8").includes("pub struct Out"),
+    "a saved function block carries its code in the library entry",
+  );
+  fs.unlinkSync(fnFile);
   await page.click("text=Delete block");
+  await page.waitForSelector("text=Pipeline is valid");
+
+  const otherDir = `${process.env.SMOKE_DIR}/other`;
+  fs.mkdirSync(otherDir, { recursive: true });
+  fs.writeFileSync(`${otherDir}/flow.toml`, "");
+  await page.click("#file-open");
+  await page.click("#discard-confirm");
+  await page.fill("#fs-path", otherDir);
+  await page.press("#fs-path", "Enter");
+  await page.click(".files .file:has-text('flow.toml')");
+  await page.waitForSelector("text=flow.toml: Opened flow.toml");
+  for (let i = 0; i < 2; i++) {
+    await page.click("#lib-open");
+    await page.click(".lib-item .file:has-text('fnlib')");
+    await page.waitForSelector('text=Inserted "fnlib" from the library');
+    await settle();
+  }
+  check(
+    fs.readFileSync(`${otherDir}/functions/function-1.rs`, "utf8").includes("pub struct Out") &&
+      fs.readFileSync(`${otherDir}/functions/function-1-2.rs`, "utf8").includes("pub struct Out"),
+    "each inserted copy gets its own code file in the other pipeline's folder, after the original was deleted",
+  );
+  check((await page.inputValue("#block-source")) === "functions/function-1-2.rs", "the copy points at its own file");
+  const copyPorts = await page.locator("table.ports tr td:first-child").allInnerTexts();
+  check(copyPorts.join(",") === "issue,research,title,body,fail", "the copy keeps the ports of its code");
+  await page.waitForFunction(() => !document.body.innerText.includes("ports do not match the code"));
+  check(true, "the copies validate against their own code");
+
+  await page.click("#file-open");
+  await page.click("#discard-confirm");
+  await page.fill("#fs-path", process.env.SMOKE_DIR);
+  await page.press("#fs-path", "Enter");
+  await page.click(".files .file:has-text('issue2pr.toml')");
+  await page.waitForSelector("text=issue2pr.toml: Opened issue2pr.toml");
   await page.waitForSelector("text=Pipeline is valid");
 
   await page.click(".react-flow__pane", { position: { x: 30, y: 30 } });

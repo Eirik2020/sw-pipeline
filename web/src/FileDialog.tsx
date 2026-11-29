@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type Listing } from "./api";
 
 interface Props {
@@ -29,13 +29,22 @@ export function FileDialog({ mode, dir, name, current, onPick, onCancel }: Props
   const [file, setFile] = useState(name ?? "");
   const [error, setError] = useState("");
 
+  // Only the latest folder request may update the dialog, so a slow earlier one cannot win.
+  const latest = useRef(0);
+  // True while the user has typed in the folder field since the last request, so an answer that
+  // arrives meanwhile does not overwrite what they typed.
+  const typed = useRef(false);
   const go = useCallback(async (to?: string) => {
+    const request = ++latest.current;
+    typed.current = false;
     try {
       const l = await api.fs(to);
+      if (request !== latest.current) return;
       setListing(l);
-      setPath(l.dir);
+      if (!typed.current) setPath(l.dir);
       setError("");
     } catch (e) {
+      if (request !== latest.current) return;
       setError((e as Error).message);
     }
   }, []);
@@ -70,7 +79,10 @@ export function FileDialog({ mode, dir, name, current, onPick, onCancel }: Props
           id="fs-path"
           aria-label="Folder"
           value={path}
-          onChange={(e) => setPath(e.target.value)}
+          onChange={(e) => {
+            typed.current = true;
+            setPath(e.target.value);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
               e.preventDefault();

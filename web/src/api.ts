@@ -54,12 +54,20 @@ export const api = {
       body: JSON.stringify(p),
     }).then((r) => json<{ errors: string[] }>(r)),
   library: () => fetch("/api/library").then((r) => json<{ name: string; pipeline: Pipeline }[]>(r)),
-  saveToLibrary: (name: string, p: Pipeline) =>
-    fetch(`/api/library/${encodeURIComponent(name)}`, {
+  /** Saves blocks, with the code of their function blocks, as a self-contained library entry. */
+  saveToLibrary: (name: string, p: Pipeline, file: string | null) =>
+    fetch(`/api/library/${encodeURIComponent(name)}${file ? q(file) : ""}`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(p),
     }).then(done),
+  /** A copy of a library entry for a pipeline: fresh ids, and its own code files next to it. */
+  insertFromLibrary: (name: string, file: string | null, taken: string[]) =>
+    fetch(`/api/library/${encodeURIComponent(name)}/insert`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file, taken }),
+    }).then((r) => json<Pipeline>(r)),
   removeFromLibrary: (name: string) =>
     fetch(`/api/library/${encodeURIComponent(name)}`, { method: "DELETE" }).then(done),
   /** A function block's code file: where it is, the ports its signature asks for, and any problem. */
