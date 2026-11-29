@@ -55,6 +55,15 @@ fn k(n: Option<u64>) -> String {
     n.map_or("-".into(), |n| format!("{:.1}k", n as f64 / 1000.0))
 }
 
+/// The `wiki q` cell: the queries, and the entries pruned at the start when there were any.
+fn wiki_cell(wiki: &Value) -> String {
+    let Some(queries) = wiki["queries"].as_u64() else { return "-".into() };
+    match wiki["pruned"].as_u64() {
+        Some(n) if n > 0 => format!("{queries} (-{n})"),
+        _ => queries.to_string(),
+    }
+}
+
 /// The run table, and averages under it.
 pub fn report(root: &Path, last: usize, as_json: bool) -> String {
     let all = runs(root);
@@ -119,7 +128,7 @@ pub fn report(root: &Path, last: usize, as_json: bool) -> String {
             ratio,
             s["permission_denials"].to_string(),
             format!("{}/{}", s["compactions"], s["feedback_rounds"]),
-            s["wiki"]["queries"].as_u64().map_or("-".into(), |n| n.to_string()),
+            wiki_cell(&s["wiki"]),
             s["last_report"]["status"].as_str().unwrap_or("-").to_string(),
             s["last_report"]["deviations"].as_u64().map_or("-".into(), |d| d.to_string()),
             diff,
@@ -221,6 +230,17 @@ pub fn harvest(root: &Path, all: bool) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn wiki_cell_shows_pruned_entries() {
+        assert_eq!(super::wiki_cell(&json!({"queries": 3, "pruned": 2})), "3 (-2)");
+        assert_eq!(super::wiki_cell(&json!({"queries": 3, "pruned": 0})), "3");
+        assert_eq!(super::wiki_cell(&json!({"queries": 3, "pruned": null})), "3");
+        assert_eq!(super::wiki_cell(&json!({"queries": 3})), "3");
+        assert_eq!(super::wiki_cell(&json!(null)), "-");
+    }
+
     #[test]
     fn utc_formats_dates() {
         assert_eq!(super::utc(0), "1970-01-01 00:00");

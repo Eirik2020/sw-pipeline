@@ -135,6 +135,63 @@ fn a_repository_without_commits_is_worked_on_in_place() {
     assert_eq!(out.trim(), std::fs::canonicalize(&empty).unwrap().to_str().unwrap());
 }
 
+/// The record of the only run in `dir/out`.
+fn only_run(dir: &Path) -> serde_json::Value {
+    let index = std::fs::read_to_string(dir.join("out/runs.jsonl")).unwrap();
+    assert_eq!(index.lines().count(), 1, "{index}");
+    serde_json::from_str(index.trim()).unwrap()
+}
+
+#[test]
+fn a_run_prunes_stale_wiki_entries_at_its_start() {
+    let dir = setup("prune", "true");
+    let other = dir.join("other");
+    let commit = |file: &str, text: &str| {
+        std::fs::write(other.join(file), text).unwrap();
+        git(&other, &["add", file]);
+        git(&other, &["commit", "-q", "-m", file]);
+        git(&other, &["rev-parse", "HEAD"])
+    };
+    // `old_a` is in main's history but no longer in its code; `side_b` is only on a branch.
+    let merged = commit("a.rs", "fn old_a() {}\n");
+    commit("a.rs", "fn new_a() {}\n");
+    git(&other, &["push", "-q", "origin", "HEAD:main"]);
+    git(&other, &["checkout", "-q", "-b", "side"]);
+    let unmerged = commit("b.rs", "fn side_b() {}\n");
+    git(&other, &["push", "-q", "origin", "side"]);
+    let wiki = dir.join("wiki");
+    std::fs::create_dir_all(&wiki).unwrap();
+    let entries = format!(
+        "path\tline\tlines\tsnippet\tclaim\tcommit\tblock\trun\tadded\n\
+         a.rs\t1\t1\tfn old_a()\told a\t{merged}\t\t\t1\n\
+         b.rs\t1\t1\tfn side_b()\tside b\t{unmerged}\t\t\t2\n"
+    );
+    std::fs::write(wiki.join("entries.tsv"), entries).unwrap();
+
+    let (code, _, err) = cli(&dir, &dir.join("mine"), &[("ISSUE2PR_WIKI", wiki.to_str().unwrap())]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("wiki: pruned 1 stale entries, merged 0"), "{err}");
+    let left = std::fs::read_to_string(wiki.join("entries.tsv")).unwrap();
+    assert!(!left.contains("old_a") && left.contains("side_b"), "{left}");
+    let run = only_run(&dir);
+    assert_eq!(run["summary"]["wiki"]["pruned"], 1, "{run}");
+    assert_eq!(run["summary"]["wiki"]["entries_start"], 2, "{run}");
+}
+
+#[test]
+fn a_malformed_wiki_only_warns() {
+    let dir = setup("prune-bad", "true");
+    let wiki = dir.join("wiki");
+    std::fs::create_dir_all(&wiki).unwrap();
+    std::fs::write(wiki.join("entries.tsv"), "not a header\n").unwrap();
+    let (code, _, err) = cli(&dir, &dir.join("mine"), &[("ISSUE2PR_WIKI", wiki.to_str().unwrap())]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("WARNING: wiki: nothing pruned:") && err.contains("PASS"), "{err}");
+    assert_eq!(std::fs::read_to_string(wiki.join("entries.tsv")).unwrap(), "not a header\n");
+    let run = only_run(&dir);
+    assert!(run["summary"]["wiki"]["pruned"].is_null(), "{run}");
+}
+
 #[test]
 fn every_run_gets_its_own_artifact_folder() {
     let dir = setup("folders", "true");
