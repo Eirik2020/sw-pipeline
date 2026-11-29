@@ -1,0 +1,52 @@
+flowchart LR
+  classDef agent fill:#dbe7fb,stroke:#2f6fd6,color:#1b1f27
+  classDef service fill:#e3f3e6,stroke:#2e8b57,color:#1b1f27
+  classDef pass fill:#d9f2df,stroke:#2e8b57,color:#1b1f27
+  classDef fail fill:#fbe0dc,stroke:#c0392b,color:#1b1f27
+  b_issue(["issue"])
+  b_fetch_issue["<b>fetch-issue</b><br/>gh issue view {issue} --json number,title,body,url"]
+  b_architect["<b>architect</b><br/><i>Map and, where needed, expand this repository's architecture for the issue in your input context, using researcher and concept subagents.</i><br/>skills: architect"]:::agent
+  b_wiki_architect["<b>wiki-architect</b><br/>issue2pr wiki add"]
+  b_adr_gate["<b>adr-gate</b><br/>fn functions/adr-gate.rs"]
+  b_plan["<b>plan</b><br/><i>Make an implementation plan for the issue in your input context. Follow the architecture and the decisions it lists; it is your research.</i><br/>skills: planner"]:::agent
+  b_implement["<b>implement</b><br/><i>Implement the plan for the issue in your input context on branch issue-{issue}, then open a pull request that closes #{issue}.</i><br/>skills: implementer"]:::agent
+  b_wiki_implement["<b>wiki-implement</b><br/>issue2pr wiki add"]
+  b_verify_pr["<b>verify-pr</b><br/>gh pr view issue-{issue} --json url -q .url"]
+  b_pr(["pr"]):::pass
+  b_fail(["fail"]):::fail
+  b_subagents[("<b>subagents</b><br/>Agent")]:::service
+  b_wiki[("<b>wiki</b><br/>Bash(issue2pr wiki query:*)")]:::service
+  b_repo_read[("<b>repo-read</b><br/>Read, Grep, Glob")]:::service
+  b_repo_write[("<b>repo-write</b><br/>Edit, Write, Bash(git:*), Bash(cargo:*)")]:::service
+  b_github_pr[("<b>github-pr</b><br/>Bash(gh pr create:*), Bash(gh pr view:*)")]:::service
+  b_adr[("<b>adr</b><br/>Bash(issue2pr adr query:*)")]:::service
+  b_issue -- run --> b_fetch_issue
+  b_fetch_issue -- issue --> b_architect
+  b_architect -- architecture --> b_wiki_architect
+  b_wiki_architect -- architecture --> b_adr_gate
+  b_fetch_issue -- issue --> b_plan
+  b_adr_gate -- out --> b_plan
+  b_fetch_issue -- issue --> b_implement
+  b_plan -- "plan<br/>compact if over budget" --> b_implement
+  b_implement -- log --> b_wiki_implement
+  b_wiki_implement -- log --> b_verify_pr
+  b_verify_pr -- url --> b_pr
+  b_architect <-.-> b_subagents
+  b_architect <-.-> b_wiki
+  b_plan <-.-> b_wiki
+  b_architect <-.-> b_repo_read
+  b_plan <-.-> b_repo_read
+  b_implement <-.-> b_repo_read
+  b_implement <-.-> b_repo_write
+  b_implement <-.-> b_github_pr
+  b_fetch_issue -. fail .-> b_fail
+  b_architect -. fail .-> b_fail
+  b_wiki_architect -. fail .-> b_fail
+  b_adr_gate -. fail .-> b_fail
+  b_plan -. fail .-> b_fail
+  b_implement -. fail .-> b_fail
+  b_wiki_implement -. fail .-> b_fail
+  b_verify_pr -. fail .-> b_fail
+  b_architect <-.-> b_adr
+  b_plan <-.-> b_adr
+  b_plan -. "too big: feedback" .-> b_plan
