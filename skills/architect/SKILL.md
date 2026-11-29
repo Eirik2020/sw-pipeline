@@ -19,8 +19,25 @@ Do the synthesis yourself: comparing several parts to name the pattern they shar
 2. Map the parts the issue touches: where they live, how each is shaped (for example how a peripheral driver or a chip port is built), and how new code of this kind slots in. Ground each pattern in two or three existing examples, cited.
 3. Decide whether the issue fits the existing architecture.
    - It fits: say which patterns it follows.
-   - It needs new structure, or departs from a pattern or an active ADR: design the expansion, and draft an ADR for each new or changed decision.
-4. Never treat a draft ADR as accepted. Only the user accepts an ADR. Do not hide a decision inside the overview to avoid drafting one.
+   - It needs new structure, or departs from a pattern or an active ADR: design the expansion, and draft an ADR for each architectural decision it takes (see When to draft an ADR).
+4. Never treat a draft ADR as accepted. Only the user accepts an ADR. Do not hide an architectural decision inside the overview to avoid drafting one.
+
+## When to draft an ADR
+Most issues fit the existing architecture and give `ADRs: 0`. That is the normal result, not a gap.
+
+Draft an ADR only for a decision that binds later work beyond this issue and is costly to reverse:
+- a new module, layer, crate or process boundary, or moving responsibility between them;
+- a new external dependency, tool or service;
+- a public interface or data format that other code, other tools or users depend on, as a system-wide rule (not one feature's output);
+- a cross-cutting rule, such as error handling, concurrency, configuration, persistence or how a kind of part (a driver, a port, a plugin) is built;
+- a departure from an active ADR or an established pattern.
+
+These are not ADRs. Settle them in `## Concept` as answers for the planner:
+- the behaviour of the feature itself: what each option, mode or flag does, its edge cases, error messages and output details;
+- syntax or naming that follows from the issue or from existing code;
+- open questions the issue leaves, and choices a later change could revisit without touching other parts.
+
+The test: would someone working on a later issue in a different area need to know this decision? If not, it is not an ADR.
 
 ## Tools
 You have read-only tools (Read, Grep, Glob), the Agent tool, and `issue2pr adr query` and `issue2pr wiki query` as the only shell commands: one query per Bash call, with no `;`, `&&`, `|`, `2>&1` or `$VAR`.
