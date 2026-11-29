@@ -21,11 +21,34 @@ See [docs/design.md](docs/design.md) for the decisions behind it.
 
 ## Model
 
-- **Blocks:** `start`, `step` (a command), `agent` (job role + skills), `service` (grants tools), `pass`, `fail`.
+- **Blocks:** `start`, `step` (a command), `agent` (job role + skills), `function` (Rust code), `service` (grants tools), `pass`, `fail`.
 - **Ports:** name + direction (`in`/`out`) + type: `context` (data), `error` (failure) or `transaction` (request/response).
 - **Lines** run from an `out` port to an `in` port of the same type.
 - **An agent's tools** are exactly the tools of the services its transaction ports are wired to.
 - **A valid pipeline** has one start, a pass and a fail. Every port is wired, the types match, a transaction has one responder, and pass is reachable from start.
+
+## Function blocks
+
+A function block runs a Rust function, and the function's signature is the block's interface, like a MATLAB Function block in Simulink. The code lives in a `.rs` file next to the pipeline file (by default `functions/<block>.rs`):
+
+```rust
+pub struct Out {
+    pub title: String,
+    pub body: String,
+}
+
+pub fn run(issue: &str, research: &str) -> Result<Out, String> {
+    let (title, body) = issue.split_once('\n').ok_or("the issue has no body")?;
+    Ok(Out { title: title.to_string(), body: format!("{body}\n{research}") })
+}
+```
+
+- Each argument of `run` is a context input port of the same name. Arguments are `&str`.
+- `Result<String, String>` gives one output port named `out`. `Result<Out, String>` gives one output port per field of `struct Out`.
+- `Err(message)` goes down the block's `fail` line.
+- In the editor, "Edit in VS Code" opens the file (it runs `code`, or the command in `SW_PIPELINE_EDITOR`), and "Update ports from code" sets the block's ports from the signature. A pipeline whose ports do not match the code is not valid.
+- The file is compiled with `rustc` on first use and again when it changes, so `rustc` must be on the `PATH` where the pipeline runs. Only the standard library is available.
+- The function runs in the target repository's folder, with `ISSUE2PR_ISSUE` and `ISSUE2PR_BRANCH` in its environment.
 
 ## Use
 

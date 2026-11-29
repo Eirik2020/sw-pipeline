@@ -1,3 +1,4 @@
+use crate::function;
 use crate::model::{Block, Dir, Kind, Pipeline, PortType};
 use crate::validate::{order, validate};
 use std::collections::HashMap;
@@ -19,6 +20,8 @@ pub struct Cfg {
     pub repo: PathBuf,
     pub out: PathBuf,
     pub skills: PathBuf,
+    /// Folder of the pipeline file. Function blocks find their code relative to it.
+    pub base: PathBuf,
     pub issue: u64,
     pub branch: String,
 }
@@ -214,7 +217,8 @@ fn context_inputs(b: &Block) -> impl Iterator<Item = &str> {
 
 /// Runs the pipeline. Ok(pass output) or Err(message delivered to the fail block).
 pub fn run(cfg: &Cfg, p: &Pipeline) -> Result<String, String> {
-    let errs = validate(p);
+    let mut errs = validate(p);
+    errs.extend(function::check(p, Some(&cfg.base)));
     if !errs.is_empty() {
         return Err(format!("pipeline is not valid:\n  {}", errs.join("\n  ")));
     }
@@ -238,19 +242,37 @@ pub fn run(cfg: &Cfg, p: &Pipeline) -> Result<String, String> {
             .ports_of(Dir::Out, PortType::Context)
             .next()
             .map(|port| port.name.clone());
-        let result: Result<String, String> = match b.kind {
-            Kind::Start => Ok(format!("issue #{}", cfg.issue)),
+        let single = |text: String| out_port.clone().map(|port| (port, text)).into_iter().collect();
+        let result: Result<Vec<(String, String)>, String> = match b.kind {
+            Kind::Start => Ok(single(format!("issue #{}", cfg.issue))),
             Kind::Pass => {
                 let port = context_inputs(b).next().expect("validated");
                 return Ok(input_of(&values, b, port));
             }
             Kind::Fail | Kind::Service => continue,
-            Kind::Step => run_step(cfg, b),
-            Kind::Agent => run_agent(cfg, p, b, &mut values, &mut sessions),
+            Kind::Step => run_step(cfg, b).map(single),
+            Kind::Agent => run_agent(cfg, p, b, &mut values, &mut sessions).map(single),
+            Kind::Function => {
+                let inputs: Vec<(String, String)> = context_inputs(b)
+                    .map(|port| (port.to_string(), input_of(&values, b, port)))
+                    .collect();
+                log(&format!("[{}] running function {}", b.id, b.source));
+                let vars = [
+                    ("ISSUE2PR_ISSUE", cfg.issue.to_string()),
+                    ("ISSUE2PR_BRANCH", cfg.branch.clone()),
+                ];
+                let env = function::Env {
+                    cache: &cfg.out.join("../functions"),
+                    work: &cfg.out.join(format!("{}-io", b.id)),
+                    cwd: &cfg.repo,
+                    vars: &vars,
+                };
+                function::run(&env, &function::path(&cfg.base, b), &inputs)
+            }
         };
         match result {
-            Ok(text) => {
-                if let Some(port) = out_port {
+            Ok(outputs) => {
+                for (port, text) in outputs {
                     fs::write(cfg.out.join(format!("{}.{port}.md", b.id)), &text).ok();
                     values.insert((b.id.clone(), port), text);
                 }

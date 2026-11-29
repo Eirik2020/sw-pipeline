@@ -1,10 +1,17 @@
-import type { Pipeline } from "./types";
+import type { Pipeline, Port } from "./types";
 
 // The only coupling to the backend: the HTTP API served by crates/server.
 
 async function json<T>(res: Response): Promise<T> {
   if (!res.ok) throw new Error(await res.text());
   return res.json() as Promise<T>;
+}
+
+export interface FunctionInfo {
+  path: string;
+  exists: boolean;
+  ports: Port[];
+  problem: string | null;
 }
 
 export interface Listing {
@@ -40,8 +47,8 @@ export const api = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(p),
     }).then((r) => json<{ errors: string[] }>(r)),
-  validate: (p: Pipeline) =>
-    fetch("/api/validate", {
+  validate: (p: Pipeline, file: string | null) =>
+    fetch(`/api/validate${file ? q(file) : ""}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(p),
@@ -55,6 +62,16 @@ export const api = {
     }).then(done),
   removeFromLibrary: (name: string) =>
     fetch(`/api/library/${encodeURIComponent(name)}`, { method: "DELETE" }).then(done),
+  /** A function block's code file: where it is, the ports its signature asks for, and any problem. */
+  fn: (file: string, source: string) =>
+    fetch(`/api/function${q(file)}&source=${encodeURIComponent(source)}`).then((r) => json<FunctionInfo>(r)),
+  /** Creates the code file from the template if it is missing, and with "edit" opens it in VS Code. */
+  fnAction: (action: "create" | "edit", file: string, source: string, id: string) =>
+    fetch("/api/function", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action, file, source, id }),
+    }).then((r) => json<FunctionInfo>(r)),
   skills: () => fetch("/api/skills").then((r) => json<string[]>(r)),
   run: (file: string, issue: number, repo: string) =>
     fetch("/api/runs", {

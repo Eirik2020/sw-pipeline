@@ -103,6 +103,8 @@ export function App() {
   const [file, setFile] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [native, setNative] = useState(false);
+  // Bumped when files outside the editor may have changed, to check function code again.
+  const [recheck, setRecheck] = useState(0);
   const rf = useRef<ReactFlowInstance<BlockNodeType, Edge> | null>(null);
   const logRef = useRef<HTMLPreElement>(null);
 
@@ -161,10 +163,16 @@ export function App() {
   useEffect(() => {
     if (status === "Loading…") return;
     const t = setTimeout(() => {
-      api.validate(pipeline).then((r) => setErrors(r.errors)).catch(() => {});
+      api.validate(pipeline, file).then((r) => setErrors(r.errors)).catch(() => {});
     }, 300);
     return () => clearTimeout(t);
-  }, [pipeline, status]);
+  }, [pipeline, status, file, recheck]);
+
+  useEffect(() => {
+    const onFocus = () => setRecheck((n) => n + 1);
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
 
   useEffect(() => {
     logRef.current?.scrollTo(0, logRef.current.scrollHeight);
@@ -262,7 +270,18 @@ export function App() {
       ...(kind === "agent" ? { role: "", skills: [] } : {}),
       ...(kind === "step" ? { command: [] } : {}),
       ...(kind === "service" ? { tools: [] } : {}),
+      ...(kind === "function" ? { source: `functions/${kind}-${i}.rs` } : {}),
     };
+    if (kind === "function" && file) {
+      // Start the block with a working code file, so it can be wired and run straight away.
+      api
+        .fnAction("create", file, b.source!, b.id)
+        .then(() => {
+          setStatus(`Created ${b.source}`);
+          setRecheck((n) => n + 1);
+        })
+        .catch((e) => setStatus(`Could not create ${b.source}: ${e.message}`));
+    }
     setNodes((ns) => [...ns, toNode(b)]);
     setSelected(b.id);
     setDirty(true);
@@ -529,7 +548,7 @@ export function App() {
           </section>
           <section className="strip-section">
             <div className="strip-tools" role="group" aria-label="Add block">
-              {(["agent", "step", "service", "start", "pass", "fail"] as Kind[]).map((k) => (
+              {(["agent", "step", "function", "service", "start", "pass", "fail"] as Kind[]).map((k) => (
                 <button key={k} className="tool" onClick={() => add(k)} aria-label={`Add ${k} block`}>
                   <span className={`tool-icon mini kind-${k}`} />+ {k}
                 </button>
@@ -624,6 +643,8 @@ export function App() {
               key={current.id}
               block={current}
               skills={skills}
+              file={file}
+              notify={setStatus}
               onChange={updateBlock}
               onRename={rename}
               onDelete={() => remove(current.id)}

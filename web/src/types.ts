@@ -1,6 +1,6 @@
 // Mirrors crates/core/src/model.rs. The pipeline file is the source of truth; this is only its JSON shape.
 
-export type Kind = "start" | "step" | "agent" | "service" | "pass" | "fail";
+export type Kind = "start" | "step" | "agent" | "function" | "service" | "pass" | "fail";
 export type Dir = "in" | "out";
 export type PortType = "context" | "error" | "transaction";
 
@@ -17,6 +17,8 @@ export interface Block {
   skills?: string[];
   command?: string[];
   tools?: string[];
+  /** Function blocks: the Rust file with the block's code, relative to the pipeline file. */
+  source?: string;
   ports: Port[];
   x: number;
   y: number;
@@ -55,6 +57,12 @@ export function defaultPorts(kind: Kind): Port[] {
         { name: "out", dir: "out", type: "context" },
         { name: "fail", dir: "out", type: "error" },
         { name: "repo", dir: "out", type: "transaction" },
+      ];
+    case "function":
+      return [
+        { name: "input", dir: "in", type: "context" },
+        { name: "out", dir: "out", type: "context" },
+        { name: "fail", dir: "out", type: "error" },
       ];
     case "service":
       return [{ name: "requests", dir: "in", type: "transaction" }];

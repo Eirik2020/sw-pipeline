@@ -1,5 +1,5 @@
 use pipeline::run::{run, Cfg};
-use pipeline::{chart, validate, Pipeline};
+use pipeline::{chart, function, validate, Pipeline};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,7 +36,12 @@ fn load(path: &Path) -> Pipeline {
     Pipeline::from_toml(&text).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())))
 }
 
-fn cfg(issue: u64, repo: &str) -> Cfg {
+fn base_of(pipeline: &Path) -> PathBuf {
+    let dir = pipeline.parent().filter(|d| !d.as_os_str().is_empty());
+    fs::canonicalize(dir.unwrap_or(Path::new("."))).unwrap_or_else(|e| die(&format!("pipeline folder: {e}")))
+}
+
+fn cfg(issue: u64, repo: &str, pipeline: &Path) -> Cfg {
     let repo = fs::canonicalize(repo).unwrap_or_else(|e| die(&format!("repo dir: {e}")));
     let window: usize = env_or("ISSUE2PR_WINDOW", 1_000_000);
     let ratio: f64 = env_or("ISSUE2PR_RATIO", 0.4);
@@ -70,6 +75,7 @@ fn cfg(issue: u64, repo: &str) -> Cfg {
         skills: env::var("ISSUE2PR_SKILLS")
             .map(PathBuf::from)
             .unwrap_or_else(|_| repo_root().join("skills")),
+        base: base_of(pipeline),
         issue,
         branch: format!("issue-{issue}"),
     }
@@ -90,7 +96,8 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("graph") => print!("{}", chart::mermaid(&p)),
         Some("validate") => {
-            let errs = validate(&p);
+            let mut errs = validate(&p);
+            errs.extend(function::check(&p, Some(&base_of(&pipeline_path))));
             if errs.is_empty() {
                 println!("{} is valid", pipeline_path.display());
             } else {
@@ -104,7 +111,7 @@ fn main() {
             let issue: u64 = args[1]
                 .parse()
                 .unwrap_or_else(|_| die("issue number must be a positive integer"));
-            let cfg = cfg(issue, args.get(2).map(String::as_str).unwrap_or("."));
+            let cfg = cfg(issue, args.get(2).map(String::as_str).unwrap_or("."), &pipeline_path);
             eprintln!(
                 "issue2pr: issue #{issue}, model {}, pipeline {}, start budget {} tokens (job section max {}, role max {}), artifacts in {}",
                 cfg.model,

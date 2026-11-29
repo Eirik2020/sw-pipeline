@@ -6,7 +6,10 @@
 //!   PUT  /api/pipeline?file=PATH  save, creating the file if needed (always written, errors returned)
 //!   GET  /api/info                the startup file, and whether system file dialogs are available
 //!   POST /api/dialog              show a system Open or Save dialog: {"mode": "open"|"save", "dir", "name"}
-//!   POST /api/validate            validate a pipeline without saving
+//!   POST /api/validate?file=PATH  validate a pipeline without saving (PATH locates function code)
+//!   GET  /api/function?file=PATH&source=REL   a function block's code file: path, ports, problems
+//!   POST /api/function            {"action": "create"|"edit", "file", "source", "id"}: write the
+//!                                 starting template if the file is missing, or open it in VS Code
 //!   GET  /api/chart?file=PATH     Mermaid flowchart of a saved pipeline
 //!   GET  /api/skills              skill names available to agent blocks
 //!   GET  /api/library             saved blocks: [{"name", "pipeline"}], each a fragment of blocks and lines
@@ -28,7 +31,7 @@ use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
-use pipeline::{chart, validate, Pipeline};
+use pipeline::{chart, function, validate, Pipeline, Port};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -187,6 +190,20 @@ fn resolve(app: &App, file: &Option<String>) -> Result<PathBuf, ApiError> {
     Ok(if path.is_absolute() { path.to_path_buf() } else { folder(app).join(path) })
 }
 
+fn base_of(pipeline: &Path) -> PathBuf {
+    match pipeline.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// Every problem with a pipeline. `file` is where it is saved, which locates function code.
+fn check(p: &Pipeline, file: Option<&Path>) -> Vec<String> {
+    let mut errors = validate(p);
+    errors.extend(function::check(p, file.map(base_of).as_deref()));
+    errors
+}
+
 fn load(path: &Path) -> Result<Pipeline, ApiError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| (StatusCode::NOT_FOUND, format!("cannot read {}: {e}", path.display())))?;
@@ -273,8 +290,9 @@ async fn get_pipeline(
     State(app): State<Shared>,
     Query(q): Query<FileQuery>,
 ) -> Result<Json<Loaded>, ApiError> {
-    let pipeline = load(&resolve(&app, &q.file)?)?;
-    let errors = validate(&pipeline);
+    let file = resolve(&app, &q.file)?;
+    let pipeline = load(&file)?;
+    let errors = check(&pipeline, Some(&file));
     Ok(Json(Loaded { pipeline, errors }))
 }
 
@@ -283,12 +301,111 @@ async fn put_pipeline(
     Query(q): Query<FileQuery>,
     Json(p): Json<Pipeline>,
 ) -> Result<Json<Checked>, ApiError> {
-    std::fs::write(resolve(&app, &q.file)?, p.to_toml()).map_err(bad)?;
-    Ok(Json(Checked { errors: validate(&p) }))
+    let file = resolve(&app, &q.file)?;
+    std::fs::write(&file, p.to_toml()).map_err(bad)?;
+    Ok(Json(Checked { errors: check(&p, Some(&file)) }))
 }
 
-async fn post_validate(Json(p): Json<Pipeline>) -> Json<Checked> {
-    Json(Checked { errors: validate(&p) })
+async fn post_validate(
+    State(app): State<Shared>,
+    Query(q): Query<FileQuery>,
+    Json(p): Json<Pipeline>,
+) -> Result<Json<Checked>, ApiError> {
+    let file = match &q.file {
+        Some(_) => Some(resolve(&app, &q.file)?),
+        None => None,
+    };
+    Ok(Json(Checked { errors: check(&p, file.as_deref()) }))
+}
+
+#[derive(Deserialize)]
+struct FunctionQuery {
+    file: Option<String>,
+    source: String,
+}
+
+#[derive(Deserialize)]
+struct FunctionRequest {
+    action: String,
+    file: Option<String>,
+    source: String,
+    id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FunctionInfo {
+    path: String,
+    exists: bool,
+    /// The ports the code asks for. Empty when the file is missing or cannot be read as a function.
+    ports: Vec<Port>,
+    problem: Option<String>,
+}
+
+/// The code file of a function block: a relative `.rs` path below the pipeline file's folder.
+fn function_file(app: &App, file: &Option<String>, source: &str) -> Result<PathBuf, ApiError> {
+    let rel = Path::new(source);
+    let inside = rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !inside || rel.extension().is_none_or(|e| e != "rs") {
+        return Err(bad(format!(
+            "\"{source}\" is not a valid code file: use a relative path ending in .rs"
+        )));
+    }
+    let pipeline = resolve(app, file)?;
+    Ok(base_of(&pipeline).join(rel))
+}
+
+fn describe(path: &Path) -> FunctionInfo {
+    let read = std::fs::read_to_string(path);
+    let sig = match &read {
+        Ok(src) => function::signature(src),
+        Err(_) => Err("the code file does not exist yet".to_string()),
+    };
+    FunctionInfo {
+        path: path.display().to_string(),
+        exists: read.is_ok(),
+        ports: sig.as_ref().map(function::ports).unwrap_or_default(),
+        problem: sig.err(),
+    }
+}
+
+async fn get_function(
+    State(app): State<Shared>,
+    Query(q): Query<FunctionQuery>,
+) -> Result<Json<FunctionInfo>, ApiError> {
+    Ok(Json(describe(&function_file(&app, &q.file, &q.source)?)))
+}
+
+async fn post_function(
+    State(app): State<Shared>,
+    Json(req): Json<FunctionRequest>,
+) -> Result<Json<FunctionInfo>, ApiError> {
+    let path = function_file(&app, &req.file, &req.source)?;
+    if !path.exists() {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(bad)?;
+        }
+        let id = req.id.as_deref().unwrap_or("function");
+        std::fs::write(&path, function::template(id)).map_err(bad)?;
+    }
+    match req.action.as_str() {
+        "create" => {}
+        "edit" => {
+            let editor = std::env::var("SW_PIPELINE_EDITOR").unwrap_or_else(|_| "code".into());
+            let started = std::process::Command::new(&editor)
+                .arg(&path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Err(e) = started {
+                return Err(bad(format!(
+                    "cannot start \"{editor}\": {e}. The file is {}",
+                    path.display()
+                )));
+            }
+        }
+        other => return Err(bad(format!("unknown action \"{other}\""))),
+    }
+    Ok(Json(describe(&path)))
 }
 
 async fn get_chart(
@@ -378,7 +495,7 @@ async fn start_run(
     Json(req): Json<RunRequest>,
 ) -> Result<Json<Started>, ApiError> {
     let file = resolve(&app, &req.file)?;
-    let errors = validate(&load(&file)?);
+    let errors = check(&load(&file)?, Some(&file));
     if !errors.is_empty() {
         return Err(bad(format!("pipeline is not valid: {}", errors.join("; "))));
     }
@@ -474,6 +591,7 @@ pub async fn start(opts: Options) -> std::io::Result<(SocketAddr, JoinHandle<()>
         .route("/api/fs", get(list_dir))
         .route("/api/pipeline", get(get_pipeline).put(put_pipeline))
         .route("/api/validate", post(post_validate))
+        .route("/api/function", get(get_function).post(post_function))
         .route("/api/chart", get(get_chart))
         .route("/api/skills", get(get_skills))
         .route("/api/library", get(get_library))

@@ -1,6 +1,7 @@
 // Browser smoke test of the editor against a running sw-server.
 // Start sw-server on a scratch folder that holds issue2pr.toml and an empty folder sub/, and pass that
-// folder as SMOKE_DIR. Pass an empty scratch folder as --library. The test writes sub/copy.toml.
+// folder as SMOKE_DIR. Pass an empty scratch folder as --library, and set SW_PIPELINE_EDITOR=true
+// so that "Edit in VS Code" starts a harmless command. The test writes sub/copy.toml and functions/.
 // Usage: SMOKE_URL=http://127.0.0.1:8787 SMOKE_SHOT=editor.png node smoke.cjs
 const { chromium } = require("playwright");
 
@@ -89,6 +90,26 @@ function check(ok, what) {
   await page.click(".files .file:has-text('issue2pr.toml')");
   await page.waitForSelector("text=issue2pr.toml: Opened issue2pr.toml");
   await settle();
+
+  const fs = require("fs");
+  const fnFile = `${process.env.SMOKE_DIR}/functions/function-1.rs`;
+  await page.click("text=+ function");
+  await page.waitForSelector("text=Created functions/function-1.rs");
+  check(fs.readFileSync(fnFile, "utf8").includes("pub fn run(input: &str)"), "a new function block gets a code file from the template");
+  fs.writeFileSync(
+    fnFile,
+    "pub struct Out { pub title: String, pub body: String }\n" +
+      "pub fn run(issue: &str, research: &str) -> Result<Out, String> { Err(format!(\"{issue}{research}\")) }\n",
+  );
+  await page.click("#fn-sync");
+  await page.waitForSelector("text=Ports of function-1 updated");
+  const ports = await page.locator("table.ports tr td:first-child").allInnerTexts();
+  check(ports.join(",") === "issue,research,title,body,fail", "ports follow the function signature");
+  await page.click("#fn-edit");
+  await page.waitForSelector("text=in VS Code");
+  check(true, "Edit in VS Code starts the editor on the code file");
+  await page.click("text=Delete block");
+  await page.waitForSelector("text=Pipeline is valid");
 
   await page.click(".react-flow__pane", { position: { x: 30, y: 30 } });
   const mid = await page.locator(".react-flow__edge .react-flow__edge-path").first().evaluate((path) => {

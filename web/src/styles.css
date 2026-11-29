@@ -205,3 +205,6 @@ table.ports td { padding: 3px 4px; border-bottom: 1px solid #e2e2e2; }
 .lib-item .file { flex: 1; }
 .files .lib-remove { width: auto; color: var(--muted); text-decoration: underline; font-family: var(--font); }
 .modal .muted { margin: 0 0 4px; }
+.tool-icon.mini.kind-function::after { content: "fn"; display: block; font: italic 11px/18px var(--mono); text-align: center; }
+.fn-actions { margin-top: 6px; flex-wrap: wrap; }
+.note { margin: 6px 0 0; }
