@@ -201,6 +201,20 @@ Browser smoke test (start `sw-server` with the stubs on `PATH` and a scratch cop
 cd web && SMOKE_URL=http://127.0.0.1:8787 node smoke.cjs
 ```
 
+## Factory folder
+
+The tool keeps what it works with and produces in a separate folder, the factory:
+
+```
+sw-factory/
+  settings.toml   default values for the ISSUE2PR_* and SW_PIPELINE_* variables below
+  pipelines/      pipeline files; pipelines/issue2pr.toml is the default pipeline
+  library/        saved blocks
+  runs/           one folder per run, and runs.jsonl
+```
+
+The factory is `SW_FACTORY`, or else a folder named `sw-factory` next to this checkout. Without one, the tool uses its own `pipelines/` and `library/` and `~/.issue2pr`. In `settings.toml`, each line is a variable, like `ISSUE2PR_MODEL = "sonnet"`; a variable set in the environment wins over the file.
+
 ## Settings
 
 | Variable | Default | Meaning |
@@ -214,7 +228,7 @@ cd web && SMOKE_URL=http://127.0.0.1:8787 node smoke.cjs
 | `ISSUE2PR_JOB_BUDGET` | 20000 | Maximum tokens for role plus skills |
 | `ISSUE2PR_COMPACT_TRIES` | 2 | Compaction attempts before feedback |
 | `ISSUE2PR_SKILLS` | `./skills` | Skill folder |
-| `ISSUE2PR_OUT` | `~/.issue2pr` | Where run artifacts go |
+| `ISSUE2PR_OUT` | factory `runs/`, else `~/.issue2pr` | Where run artifacts go |
 | `ISSUE2PR_AGENT_TIMEOUT` | 1800 | Seconds one agent call may take before it is stopped and the run fails |
 | `ISSUE2PR_STEP_TIMEOUT` | 300 | Seconds one step command or function block may take |
 | `ISSUE2PR_OUTCOME_TESTS` | 1 | Run `cargo test` in the result of a Cargo project after the run (0 turns it off) |
