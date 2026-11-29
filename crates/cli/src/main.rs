@@ -1,4 +1,8 @@
+mod report;
+
 use pipeline::run::{run, Cfg};
+use pipeline::telemetry::{self, now_ms, Telemetry};
+use serde_json::json;
 use pipeline::workspace::{self, Workspace};
 use pipeline::{chart, signature, subsystem, validate, Pipeline};
 use std::collections::HashMap;
@@ -12,6 +16,8 @@ const USAGE: &str = "usage:
   issue2pr signature                           print the pipeline's inputs and outputs
   issue2pr graph                               print the pipeline as a Mermaid flowchart
   issue2pr validate                            check the pipeline file
+  issue2pr report [--last N] [--json]          table of recorded runs (default: last 20)
+  issue2pr harvest [--all]                     fetch the state of each run's PR with gh
 A pipeline is called like a function: each start block is an input, given by position or as
 --NAME VALUE (or --NAME=VALUE), and each pass block is an output.
 options:
@@ -22,8 +28,20 @@ options:
   --json              print the outputs as a JSON object";
 
 fn die(msg: &str) -> ! {
-    eprintln!("issue2pr: {msg}");
+    telemetry::log(msg);
     exit(1)
+}
+
+fn out_root() -> PathBuf {
+    env::var("ISSUE2PR_OUT").map(PathBuf::from).unwrap_or_else(|_| {
+        Path::new(&env::var("HOME").unwrap_or_else(|_| ".".into())).join(".issue2pr")
+    })
+}
+
+/// `git -C dir args`, trimmed stdout, or None.
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 fn env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -54,7 +72,7 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
     let repo = fs::canonicalize(repo).unwrap_or_else(|e| die(&format!("repo dir: {e}")));
     let window: usize = env_or("ISSUE2PR_WINDOW", 1_000_000);
     let ratio: f64 = env_or("ISSUE2PR_RATIO", 0.4);
-    let overhead: usize = env_or("ISSUE2PR_OVERHEAD", 50_000);
+    let overhead: usize = env_or("ISSUE2PR_OVERHEAD", 15_000);
     let budget = ((window as f64 * ratio) as usize)
         .checked_sub(overhead)
         .unwrap_or_else(|| die("overhead is larger than the start limit"));
@@ -66,14 +84,11 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "repo".into());
-    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
     let stem = pipeline.file_stem().map_or("pipeline".into(), |s| s.to_string_lossy().into_owned());
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let root = env::var("ISSUE2PR_OUT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| Path::new(&home).join(".issue2pr"));
+    let root = out_root();
     fs::create_dir_all(&root).unwrap_or_else(|e| die(&format!("out dir: {e}")));
     // A new folder for every run: two runs never share or overwrite artifacts.
     let out = (1..)
@@ -93,7 +108,6 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
         job_budget,
         compact_tries: env_or("ISSUE2PR_COMPACT_TRIES", 2),
         repo,
-        out,
         skills: env::var("ISSUE2PR_SKILLS")
             .map(PathBuf::from)
             .unwrap_or_else(|_| repo_root().join("skills")),
@@ -102,6 +116,11 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
         agent_timeout: std::time::Duration::from_secs(env_or("ISSUE2PR_AGENT_TIMEOUT", 1800)),
         step_timeout: std::time::Duration::from_secs(env_or("ISSUE2PR_STEP_TIMEOUT", 300)),
         inputs,
+        overhead,
+        tel: Telemetry::new(&out).unwrap_or_else(|e| die(&e)),
+        root: out.clone(),
+        scope: String::new(),
+        out,
     }
 }
 
@@ -198,17 +217,21 @@ fn main() {
                 die(&format!("{e}\n  {}", signature::describe(&stem_of(&pipeline_path), &p)))
             });
             let mut cfg = cfg(inputs, &call.repo, &pipeline_path);
+            telemetry::log_to(&cfg.out.join("run.log")).unwrap_or_else(|e| die(&e));
+            let started = now_ms();
+            let origin_repo = cfg.repo.clone();
             let ws = if call.in_place {
                 Workspace::InPlace { path: cfg.repo.clone(), why: "--in-place was given".into() }
             } else {
                 workspace::prepare(&cfg.repo, &cfg.out.join("worktree")).unwrap_or_else(|e| die(&e))
             };
-            eprintln!("issue2pr: {}", ws.describe());
+            telemetry::log(&ws.describe());
             cfg.repo = ws.path().to_path_buf();
+            let base_commit = git(&cfg.repo, &["rev-parse", "HEAD"]);
             let mut shown: Vec<String> = cfg.inputs.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
             shown.sort();
-            eprintln!(
-                "issue2pr: {} with {}, model {}, start budget {} tokens (job section max {}, role max {}), artifacts in {}",
+            telemetry::log(&format!(
+                "{} with {}, model {}, start budget {} tokens (job section max {}, role max {}), artifacts in {}",
                 pipeline_path.display(),
                 if shown.is_empty() { "no inputs".into() } else { shown.join(", ") },
                 cfg.model,
@@ -216,23 +239,147 @@ fn main() {
                 cfg.job_budget,
                 cfg.role_budget,
                 cfg.out.display()
-            );
-            match run(&cfg, &p) {
+            ));
+            let result = run(&cfg, &p);
+            let rec = Record { cfg: &cfg, pipeline: &pipeline_path, origin: &origin_repo, ws: &ws, base: base_commit, started };
+            match result {
                 Ok(outputs) => {
+                    rec.write(Ok(&outputs));
                     if let Err(e) = ws.remove() {
-                        eprintln!("issue2pr: could not remove the worktree: {e}");
+                        telemetry::log(&format!("could not remove the worktree: {e}"));
                     }
-                    eprintln!("issue2pr: PASS");
+                    telemetry::log("PASS");
                     print_outputs(&outputs, call.json);
                 }
                 Err(msg) => {
+                    rec.write(Err(&msg));
                     if let Workspace::Worktree { path, .. } = &ws {
-                        eprintln!("issue2pr: the worktree is kept for a look at {}", path.display());
+                        telemetry::log(&format!("the worktree is kept for a look at {}", path.display()));
                     }
                     die(&format!("FAIL at {msg}"))
                 }
             }
         }
+        Some("report") => {
+            let mut last = 20;
+            let mut as_json = false;
+            let mut it = args[1..].iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--last" => last = it.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| die("--last needs a number")),
+                    "--json" => as_json = true,
+                    _ => die(USAGE),
+                }
+            }
+            print!("{}", report::report(&out_root(), last, as_json));
+        }
+        Some("harvest") => {
+            let all = args[1..].iter().any(|a| a == "--all");
+            print!("{}", report::harvest(&out_root(), all).unwrap_or_else(|e| die(&e)));
+        }
         _ => die(USAGE),
+    }
+}
+
+/// What `run.json` and the `runs.jsonl` line are made from.
+struct Record<'a> {
+    cfg: &'a Cfg,
+    pipeline: &'a Path,
+    origin: &'a Path,
+    ws: &'a Workspace,
+    base: Option<String>,
+    started: u64,
+}
+
+impl Record<'_> {
+    /// Measures what the run left in the repository, then writes `run.json` in the run folder
+    /// and appends a summary line to `<ISSUE2PR_OUT>/runs.jsonl`.
+    fn write(&self, result: Result<&[(String, String)], &String>) {
+        let cfg = self.cfg;
+        let tests: bool = env_or("ISSUE2PR_OUTCOME_TESTS", 1u8) == 1;
+        let limit = std::time::Duration::from_secs(env_or("ISSUE2PR_OUTCOME_TIMEOUT", 900));
+        let outcome = telemetry::outcome(&cfg.repo, self.base.as_deref(), tests, limit, &cfg.out);
+        let events = cfg.tel.events();
+        let summary = telemetry::summarize(&events);
+        let ended = now_ms();
+        let outputs: serde_json::Map<String, serde_json::Value> = match result {
+            Ok(o) => o.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect(),
+            Err(_) => Default::default(),
+        };
+        let pr_url = outputs.values().filter_map(|v| v.as_str()).find_map(telemetry::pr_url);
+        let est_vs_real: Vec<_> = events
+            .iter()
+            .filter(|e| e["event"] == "agent_call" && e["call"] == "task")
+            .filter_map(|e| e["est_vs_real"].as_f64())
+            .collect();
+        let tool_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let run_name = cfg.out.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let repo_name = self.origin.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let (kind, base_ref) = match self.ws {
+            Workspace::Worktree { base, .. } => ("worktree", Some(base.clone())),
+            Workspace::InPlace { .. } => ("in-place", None),
+        };
+        let blocks: Vec<_> = events.iter().filter(|e| e["event"] == "block_end").cloned().collect();
+        let common = json!({
+            "run": run_name,
+            "dir": cfg.out,
+            "started": self.started,
+            "ended": ended,
+            "duration_ms": ended - self.started,
+            "result": if result.is_ok() { "pass" } else { "fail" },
+            "error": result.err(),
+            "repo": repo_name,
+            "pipeline": self.pipeline.file_stem().map(|s| s.to_string_lossy().into_owned()),
+            "inputs": cfg.inputs,
+            "model": cfg.model,
+            "pr_url": pr_url,
+            "est_vs_real": est_vs_real,
+            "summary": summary,
+            "outcome": outcome,
+        });
+        let mut full = common.clone();
+        full["pipeline_file"] = json!(self.pipeline);
+        full["pipeline_blob"] = json!(git(&tool_dir, &["hash-object", &self.pipeline.to_string_lossy()]));
+        full["sw_pipeline"] = json!({
+            "commit": git(&tool_dir, &["rev-parse", "HEAD"]),
+            "dirty": git(&tool_dir, &["status", "--porcelain"]).map(|s| !s.is_empty()),
+        });
+        full["target"] = json!({
+            "path": self.origin,
+            "remote": git(self.origin, &["remote", "get-url", "origin"]),
+            "workspace": kind,
+            "base_ref": base_ref,
+            "base_commit": self.base,
+        });
+        full["settings"] = json!({
+            "window": cfg.window,
+            "overhead": cfg.overhead,
+            "budget": cfg.budget,
+            "role_budget": cfg.role_budget,
+            "job_budget": cfg.job_budget,
+            "compact_tries": cfg.compact_tries,
+            "agent_timeout_s": cfg.agent_timeout.as_secs(),
+            "step_timeout_s": cfg.step_timeout.as_secs(),
+        });
+        full["outputs"] = outputs.into();
+        full["blocks"] = blocks.into();
+        full["files"] = json!({ "events": "events.jsonl", "log": "run.log" });
+        if let Err(e) = fs::write(cfg.out.join("run.json"), serde_json::to_string_pretty(&full).unwrap_or_default()) {
+            telemetry::log(&format!("could not write run.json: {e}"));
+        }
+        let mut line = common;
+        // The index keeps the per-request context lists out; run.json has them.
+        if let Some(agents) = line["summary"]["agents"].as_object_mut() {
+            for v in agents.values_mut() {
+                v.as_object_mut().map(|m| m.remove("contexts"));
+            }
+        }
+        if let Err(e) = telemetry::append_line(&cfg.root.parent().unwrap_or(Path::new(".")).join("runs.jsonl"), &line) {
+            telemetry::log(&format!("could not append to runs.jsonl: {e}"));
+        }
+        telemetry::log(&format!(
+            "recorded: {} agent calls, {} turns, peak context {}, {} permission denials, run.json in {}",
+            summary["agent_calls"], summary["turns"], summary["peak_context"], summary["permission_denials"], cfg.out.display()
+        ));
     }
 }

@@ -29,7 +29,7 @@ fn run(name: &str, env: &[(&str, &str)]) -> Res {
         .env("STUB_LOG", &log)
         .env("ISSUE2PR_WINDOW", "10000")
         .env("ISSUE2PR_OVERHEAD", "2000")
-        .env("ISSUE2PR_JOB_BUDGET", "600");
+        .env("ISSUE2PR_JOB_BUDGET", "1000");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -122,4 +122,147 @@ fn a_hung_agent_is_stopped_and_fails_the_run() {
     assert_eq!(r.code, 1);
     assert!(r.stderr.contains("ERROR: [research] claude did not finish within 1s and was stopped"), "{}", r.stderr);
     assert!(started.elapsed().as_secs() < 20, "the run waited for the hung agent");
+}
+
+fn out_dir(name: &str) -> PathBuf {
+    let out = std::env::temp_dir().join(format!("issue2pr-test-{name}-{}", std::process::id())).join("out");
+    std::fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_dir() && !p.ends_with("functions"))
+        .expect("a run folder")
+}
+
+fn json(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap()
+}
+
+#[test]
+fn a_run_records_its_events_contexts_and_summary() {
+    let r = run("telemetry", &[("STUB_SIZE", "small")]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let dir = out_dir("telemetry");
+    for f in ["run.log", "events.jsonl", "run.json", "research.jsonl", "research.json", "research.context.md",
+              "research.input.raw.md", "research.stdin.md", "research.out.md", "plan.context.md", "fetch-issue.issue.md"] {
+        assert!(dir.join(f).exists(), "{f} is missing");
+    }
+    let log = std::fs::read_to_string(dir.join("run.log")).unwrap();
+    assert!(log.contains("issue2pr: PASS") && log.contains("[research] done, 2 turns"), "{log}");
+    assert!(log.contains("context 1"), "the log shows real context: {log}");
+    let ctx = std::fs::read_to_string(dir.join("plan.context.md")).unwrap();
+    assert!(ctx.contains("## Prompt") && ctx.contains("# research\nsmall output"), "{ctx}");
+
+    let run = json(&dir.join("run.json"));
+    assert_eq!(run["result"], "pass");
+    assert_eq!(run["pr_url"], "https://github.com/x/y/pull/1");
+    assert_eq!(run["summary"]["agent_calls"], 3);
+    assert_eq!(run["summary"]["turns"], 6);
+    assert_eq!(run["summary"]["permission_denials"], 3);
+    assert_eq!(run["summary"]["agents"]["implement"]["turns"], 2);
+    assert_eq!(run["est_vs_real"].as_array().unwrap().len(), 3);
+    assert_eq!(run["summary"]["last_report"], serde_json::json!({ "status": "done", "deviations": 1, "block": "implement" }));
+    assert!(log.contains("[implement] reports status done, 1 deviations from the plan"), "{log}");
+    let blocks: Vec<&str> = run["blocks"].as_array().unwrap().iter().map(|b| b["block"].as_str().unwrap()).collect();
+    assert_eq!(blocks, ["fetch-issue", "research", "plan", "implement", "verify-pr"]);
+    assert_eq!(run["blocks"][1]["outputs"]["research"]["to"], serde_json::json!(["plan.research"]));
+
+    let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let calls: Vec<serde_json::Value> = events
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["event"] == "agent_call")
+        .collect();
+    assert_eq!(calls[0]["block"], "research");
+    assert_eq!(calls[0]["tools"]["Read"], 1);
+    assert_eq!(calls[0]["requests"], 2);
+    assert!(calls[0]["first_context"].as_u64().unwrap() > 1000);
+    assert!(calls[0]["denied"][0].as_str().unwrap().contains("rm -rf"));
+    assert!(events.contains(r#""event":"step""#) && events.contains(r#""exit_code":0"#));
+
+    let index = std::fs::read_to_string(dir.parent().unwrap().join("runs.jsonl")).unwrap();
+    assert_eq!(index.lines().count(), 1);
+
+    let report = Command::new(env!("CARGO_BIN_EXE_issue2pr"))
+        .arg("report")
+        .env("ISSUE2PR_OUT", dir.parent().unwrap())
+        .output()
+        .unwrap();
+    let table = String::from_utf8_lossy(&report.stdout);
+    assert!(table.contains("research 2, plan 2, implement 2") || table.contains("implement 2, plan 2, research 2"), "{table}");
+    assert!(table.contains("#1") && table.contains("1 runs, 1 passed (100%)"), "{table}");
+}
+
+#[test]
+fn compaction_keeps_the_context_before_and_after() {
+    let r = run("compact-files", &[("STUB_COMPACT", "ok")]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let dir = out_dir("compact-files");
+    let raw = std::fs::read_to_string(dir.join("plan.input.raw.md")).unwrap();
+    assert!(raw.len() > 20000, "the raw input is the uncompacted one");
+    assert_eq!(std::fs::read_to_string(dir.join("plan-compact1.out.md")).unwrap(), "compressed");
+    let run = json(&dir.join("run.json"));
+    assert!(run["summary"]["compactions"].as_u64().unwrap() >= 1);
+    let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    let c: serde_json::Value = events
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|e| e["event"] == "compaction")
+        .unwrap();
+    assert!(c["before_tokens"].as_u64().unwrap() > c["after_tokens"].as_u64().unwrap());
+    assert_eq!(c["after"], "plan-compact1.out.md");
+}
+
+#[test]
+fn feedback_keeps_every_version_of_the_package() {
+    let r = run("feedback-files", &[]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let dir = out_dir("feedback-files");
+    assert!(std::fs::read_to_string(dir.join("research.research.v0.md")).unwrap().len() >= 20000);
+    assert_eq!(std::fs::read_to_string(dir.join("research.research.v1.md")).unwrap(), "short rewritten handoff");
+    assert_eq!(std::fs::read_to_string(dir.join("research.research.md")).unwrap(), "short rewritten handoff");
+    assert!(dir.join("plan.input.round1.raw.md").exists());
+    let run = json(&dir.join("run.json"));
+    assert!(run["summary"]["feedback_rounds"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn a_failed_run_is_recorded_too() {
+    let r = run("fail-record", &[("STUB_SIZE", "small"), ("STUB_NO_PR", "1")]);
+    assert_eq!(r.code, 1);
+    let dir = out_dir("fail-record");
+    let run = json(&dir.join("run.json"));
+    assert_eq!(run["result"], "fail");
+    assert!(run["error"].as_str().unwrap().starts_with("verify-pr -> fail"));
+    assert!(dir.join("verify-pr.stderr.txt").exists());
+}
+
+#[test]
+fn an_otel_endpoint_tags_every_agent_call() {
+    let dir = std::env::temp_dir().join(format!("issue2pr-test-otel-{}", std::process::id()));
+    let env_log = dir.join("env.log");
+    let _ = std::fs::create_dir_all(&dir);
+    let r = run(
+        "otel",
+        &[("STUB_SIZE", "small"), ("ISSUE2PR_OTEL_ENDPOINT", "http://127.0.0.1:4317"), ("STUB_ENV_LOG", env_log.to_str().unwrap())],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let seen = std::fs::read_to_string(&env_log).unwrap();
+    let first = seen.lines().next().unwrap();
+    assert!(first.contains("issue2pr.block=research,issue2pr.call=research"), "{first}");
+    assert!(first.ends_with("|http://127.0.0.1:4317"), "{first}");
+}
+
+#[test]
+fn agents_cannot_use_tools_outside_their_services() {
+    let dir = std::env::temp_dir().join(format!("issue2pr-test-only-{}", std::process::id()));
+    let args_log = dir.join("args.log");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::remove_file(&args_log);
+    let r = run("only", &[("STUB_SIZE", "small"), ("STUB_ARGS_LOG", args_log.to_str().unwrap())]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let seen = std::fs::read_to_string(&args_log).unwrap();
+    let research = seen.lines().find(|l| l.contains("Research this repository")).unwrap();
+    assert!(research.contains("--tools Read,Grep,Glob --strict-mcp-config"), "{research}");
+    let implement = seen.lines().find(|l| l.contains("Implement the plan")).unwrap();
+    assert!(implement.contains("--tools Read,Grep,Glob,Edit,Write,Bash --strict-mcp-config"), "{implement}");
 }

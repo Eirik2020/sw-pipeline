@@ -19,6 +19,24 @@ You execute the plan and deliver a pull request.
 - The PR body has: a summary of the change, the verification commands with their results, and any deviations from the plan.
 - Do not open the PR while the build or the tests fail. If you cannot make them pass, open it as a draft and say what fails.
 
+## Final report
+Your final message is a report for the pipeline, not a chat reply. Start it with these two lines, exactly in this form, then the sections below:
+
+```
+Status: done | partial | blocked
+Deviations: <number of deviations from the plan>
+```
+
+- `done`: every plan step is implemented, the build and tests pass, and the PR is open.
+- `partial`: a PR is open (possibly a draft), but some steps are missing or something fails.
+- `blocked`: no PR, because something outside your control stopped you. Say what.
+
+1. **PR**: the URL, and whether it is a draft.
+2. **Plan steps**: one line per step of the plan, in order: `done`, `changed` or `skipped`, and a few words.
+3. **Deviations**: for each one, what the plan said, what you did instead, and why. Write `None` if there were none.
+4. **Verification**: each command you ran to check the work, and its result (pass and fail counts for tests).
+5. **Open issues**: what is left, what you were unsure of, and anything the reviewer should look at first. Write `None` if there is nothing.
+
 ## Git mechanics
 - Create the branch named in your job role from the current HEAD before the first edit, with `git checkout -B <branch>`. It may exist from an earlier attempt; this replaces it.
 - Push with `git push --force-with-lease -u origin <branch>`, so a rerun replaces an earlier attempt on the same branch.

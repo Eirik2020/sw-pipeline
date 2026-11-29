@@ -2,12 +2,14 @@ use crate::function;
 use crate::process;
 use crate::signature;
 use crate::subsystem;
+use crate::telemetry::{self, now_ms, Telemetry};
 use crate::model::{Block, Dir, Kind, Pipeline, PortType};
 use crate::validate::{order, validate};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use serde_json::json;
 use std::time::Duration;
 
 const COMPACT_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
@@ -34,6 +36,14 @@ pub struct Cfg {
     pub step_timeout: Duration,
     /// The pipeline's inputs by name (start block id). They fill `{name}` placeholders.
     pub inputs: HashMap<String, String>,
+    /// Tokens assumed for Claude's own system prompt and tools, for the context estimate.
+    pub overhead: usize,
+    /// Records the run's events.
+    pub tel: Telemetry,
+    /// The top-level artifact folder. `out` is below it inside a subsystem.
+    pub root: PathBuf,
+    /// The subsystem path of this level ("" at the top), as `scope` in events.
+    pub scope: String,
 }
 
 pub fn est_tokens(s: &str) -> usize {
@@ -41,7 +51,7 @@ pub fn est_tokens(s: &str) -> usize {
 }
 
 fn log(msg: &str) {
-    eprintln!("issue2pr: {msg}");
+    telemetry::log(msg);
 }
 
 impl Cfg {
@@ -56,6 +66,19 @@ impl Cfg {
     fn pct(&self, tokens: usize) -> f64 {
         tokens as f64 * 100.0 / self.window as f64
     }
+
+    fn emit(&self, kind: &str, fields: serde_json::Value) {
+        self.tel.emit(&self.scope, kind, fields);
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.out.join(name)
+    }
+
+    /// An artifact's path relative to the top-level run folder, for events.
+    fn rel(&self, name: &str) -> String {
+        telemetry::rel(&self.root, &self.file(name))
+    }
 }
 
 struct Out {
@@ -63,8 +86,33 @@ struct Out {
     session: String,
 }
 
+/// What kind of agent call: the block's own task, a compaction of its input, or a rewrite
+/// of an upstream agent's output after a failed handoff.
+#[derive(Clone, Copy)]
+enum Call {
+    Task,
+    Compact,
+    Feedback,
+}
+
+impl Call {
+    fn name(self) -> &'static str {
+        match self {
+            Call::Task => "task",
+            Call::Compact => "compact",
+            Call::Feedback => "feedback",
+        }
+    }
+}
+
+/// Runs `claude -p` once. Every message goes to `<name>.jsonl` as it arrives, the result
+/// message to `<name>.json`, and the prompt, stdin and result text to `<name>.prompt.md`,
+/// `<name>.stdin.md` and `<name>.out.md`. One `agent_call` event sums it up.
+#[allow(clippy::too_many_arguments)]
 fn agent(
     cfg: &Cfg,
+    block: &str,
+    call: Call,
     name: &str,
     prompt: &str,
     input: &str,
@@ -77,41 +125,162 @@ fn agent(
         if resume.is_some() { "resuming" } else { "starting" },
         est_tokens(input)
     ));
+    fs::write(cfg.file(&format!("{name}.prompt.md")), prompt).ok();
+    fs::write(cfg.file(&format!("{name}.stdin.md")), input).ok();
+    let system_text = system.and_then(|s| fs::read_to_string(s).ok()).unwrap_or_default();
+    let estimate = cfg.overhead + est_tokens(&system_text) + est_tokens(prompt) + est_tokens(input);
     let mut cmd = Command::new("claude");
-    cmd.current_dir(&cfg.repo)
-        .args(["-p", prompt, "--output-format", "json", "--model", &cfg.model]);
+    cmd.current_dir(&cfg.repo).args([
+        "-p",
+        prompt,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        &cfg.model,
+    ]);
     if let Some(system) = system {
         cmd.arg("--append-system-prompt-file").arg(system);
     }
     if let Some(session) = resume {
         cmd.args(["--resume", session]);
     }
+    // `--allowedTools` only approves tools in advance. `--tools` is what makes the rest
+    // unavailable, so an agent has exactly the tools its services grant: without it, a
+    // read-only agent can still run read-only shell commands. No MCP servers either.
+    cmd.args(["--tools", &base_tools(tools).join(","), "--strict-mcp-config"]);
     cmd.arg("--allowedTools").args(tools);
-    let out = process::run(&mut cmd, Some(input.as_bytes()), cfg.agent_timeout, true, &format!("[{name}] claude"))?;
+    otel_env(cfg, &mut cmd, block, name);
+    let start = now_ms();
+    let stream = cfg.file(&format!("{name}.jsonl"));
+    let base = json!({
+        "block": block,
+        "call": call.name(),
+        "name": name,
+        "resumed": resume.is_some(),
+        "tools_allowed": tools,
+        "est": {
+            "overhead": cfg.overhead,
+            "system": est_tokens(&system_text),
+            "prompt": est_tokens(prompt),
+            "input": est_tokens(input),
+            "total": estimate,
+        },
+        "stream": cfg.rel(&format!("{name}.jsonl")),
+    });
+    let fail = |msg: String, extra: serde_json::Value| {
+        let mut v = base.clone();
+        v["ok"] = false.into();
+        v["error"] = msg.clone().into();
+        v["wall_ms"] = (now_ms() - start).into();
+        if let serde_json::Value::Object(m) = extra {
+            v.as_object_mut().unwrap().extend(m);
+        }
+        cfg.emit("agent_call", v);
+        msg
+    };
+    let out = process::run_tee(
+        &mut cmd,
+        Some(input.as_bytes()),
+        cfg.agent_timeout,
+        true,
+        &format!("[{name}] claude"),
+        Some(&stream),
+    )
+    .map_err(|e| fail(e, json!({})))?;
     let raw = String::from_utf8_lossy(&out.stdout).into_owned();
-    fs::write(cfg.out.join(format!("{name}.json")), &raw).ok();
-    if !out.status.success() {
-        return Err(format!("[{name}] claude exited with {}", out.status));
+    let parsed = telemetry::parse_stream(&raw);
+    if let Ok((result, _)) = &parsed {
+        fs::write(cfg.file(&format!("{name}.json")), serde_json::to_string_pretty(result).unwrap_or_default()).ok();
     }
-    let v: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("[{name}] output is not JSON: {e}"))?;
+    let stats = parsed.as_ref().map(|(r, s)| telemetry::call_fields(r, s)).unwrap_or(json!({}));
+    if !out.status.success() {
+        return Err(fail(format!("[{name}] claude exited with {}", out.status), stats));
+    }
+    let (v, _) = parsed.map_err(|e| fail(format!("[{name}] {e}"), json!({})))?;
     if v["is_error"].as_bool().unwrap_or(false) {
-        return Err(format!("[{name}] agent reported an error: {}", v["result"]));
+        return Err(fail(format!("[{name}] agent reported an error: {}", v["result"]), stats));
     }
     let text = v["result"]
         .as_str()
-        .ok_or(format!("[{name}] no result field"))?
+        .ok_or_else(|| fail(format!("[{name}] no result field"), stats.clone()))?
         .to_string();
     let session = v["session_id"]
         .as_str()
-        .ok_or(format!("[{name}] no session_id field"))?
+        .ok_or_else(|| fail(format!("[{name}] no session_id field"), stats.clone()))?
         .to_string();
+    fs::write(cfg.file(&format!("{name}.out.md")), &text).ok();
+    let mut ev = base.clone();
+    ev["ok"] = true.into();
+    ev["wall_ms"] = (now_ms() - start).into();
+    ev["output_est_tokens"] = est_tokens(&text).into();
+    ev["report"] = telemetry::report_header(&text);
+    if let serde_json::Value::Object(m) = stats {
+        ev.as_object_mut().unwrap().extend(m);
+    }
+    let first = ev["first_context"].as_u64();
+    if let Some(first) = first.filter(|_| resume.is_none()) {
+        // Estimated versus real context at the first request: how good the start check is.
+        ev["est_vs_real"] = ((estimate as f64 / first.max(1) as f64 * 100.0).round() / 100.0).into();
+    }
     log(&format!(
-        "[{name}] done, {} turns, output ~{} tokens",
+        "[{name}] done, {} turns, output ~{} tokens{}{}",
         v["num_turns"],
-        est_tokens(&text)
+        est_tokens(&text),
+        match (first, ev["peak_context"].as_u64()) {
+            (Some(f), Some(p)) => format!(", context {f} at start (estimated {estimate}), peak {p}"),
+            _ => String::new(),
+        },
+        match ev["permission_denials"].as_u64() {
+            Some(n) if n > 0 => format!(", {n} permission denials"),
+            _ => String::new(),
+        }
     ));
+    if let Some(status) = ev["report"]["status"].as_str() {
+        log(&format!("[{name}] reports status {status}, {} deviations from the plan", ev["report"]["deviations"]));
+    }
+    cfg.emit("agent_call", ev);
     Ok(Out { text, session })
+}
+
+/// The built-in tool names of permission rules: `Bash(git:*)` is tool `Bash`.
+fn base_tools(tools: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for t in tools {
+        let name = t.split('(').next().unwrap_or(t).trim().to_string();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// With `ISSUE2PR_OTEL_ENDPOINT` set, turns on Claude Code's OpenTelemetry export to that
+/// OTLP endpoint. When telemetry is on (that way or by `CLAUDE_CODE_ENABLE_TELEMETRY`), every
+/// metric and event is tagged with the run, block and call.
+fn otel_env(cfg: &Cfg, cmd: &mut Command, block: &str, name: &str) {
+    let endpoint = std::env::var("ISSUE2PR_OTEL_ENDPOINT").ok().filter(|e| !e.is_empty());
+    if let Some(endpoint) = &endpoint {
+        let protocol = std::env::var("ISSUE2PR_OTEL_PROTOCOL").unwrap_or_else(|_| "grpc".into());
+        cmd.env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
+            .env("OTEL_METRICS_EXPORTER", "otlp")
+            .env("OTEL_LOGS_EXPORTER", "otlp")
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", protocol)
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint);
+    }
+    let on = endpoint.is_some() || std::env::var("CLAUDE_CODE_ENABLE_TELEMETRY").is_ok_and(|v| v == "1");
+    if on {
+        let run = cfg.root.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut attrs = std::env::var("OTEL_RESOURCE_ATTRIBUTES").unwrap_or_default();
+        if !attrs.is_empty() {
+            attrs.push(',');
+        }
+        attrs.push_str(&format!("issue2pr.run={run},issue2pr.block={block},issue2pr.call={name}"));
+        if !cfg.scope.is_empty() {
+            attrs.push_str(&format!(",issue2pr.scope={}", cfg.scope));
+        }
+        cmd.env("OTEL_RESOURCE_ATTRIBUTES", attrs);
+    }
 }
 
 /// The job section: skills (system prompt) and the job role (prompt). Checked against its budgets.
@@ -174,11 +343,17 @@ fn system_path(cfg: &Cfg, b: &Block) -> PathBuf {
     cfg.out.join(format!("{}-system.md", b.id))
 }
 
-fn build_context(cfg: &Cfg, b: &Block, input: String) -> Result<Result<Context, Overflow>, String> {
+/// Builds an agent's context from `input`, compacting it until it fits. `round` counts the
+/// feedback rounds before this attempt. The input before compaction is kept as
+/// `<block>.input.raw.md` (`.round<N>` after feedback), and each compaction's result as the
+/// `out.md` of its call.
+fn build_context(cfg: &Cfg, b: &Block, input: String, round: usize) -> Result<Result<Context, Overflow>, String> {
     let (system_text, prompt) = job_section(cfg, b)?;
     let system = system_path(cfg, b);
     fs::write(&system, &system_text).map_err(|e| format!("system file: {e}"))?;
     let budget = cfg.budget - (est_tokens(&system_text) + est_tokens(&prompt));
+    let tag = if round == 0 { String::new() } else { format!(".round{round}") };
+    fs::write(cfg.file(&format!("{}.input{tag}.raw.md", b.id)), &input).ok();
     let mut input = input;
     let mut attempt = 0;
     loop {
@@ -201,7 +376,17 @@ fn build_context(cfg: &Cfg, b: &Block, input: String) -> Result<Result<Context, 
             budget * 4
         );
         let tools: Vec<String> = COMPACT_TOOLS.iter().map(|s| s.to_string()).collect();
-        input = agent(cfg, &format!("{}-compact{attempt}", b.id), &prompt, &input, &tools, None, None)?.text;
+        let name = format!("{}{tag}-compact{attempt}", b.id);
+        input = agent(cfg, &b.id, Call::Compact, &name, &prompt, &input, &tools, None, None)?.text;
+        cfg.emit(
+            "compaction",
+            json!({
+                "block": b.id, "round": round, "attempt": attempt, "budget": budget,
+                "before_tokens": tokens, "after_tokens": est_tokens(&input),
+                "fits": est_tokens(&input) <= budget,
+                "before": cfg.rel(&format!("{name}.stdin.md")), "after": cfg.rel(&format!("{name}.out.md")),
+            }),
+        );
     }
 }
 
@@ -256,11 +441,17 @@ fn run_graph(cfg: &Cfg, p: &Pipeline) -> Result<Vec<(String, String)>, String> {
                 .map(|port| (port.to_string(), input_of(values, b, port)))
                 .collect()
         };
+        let started = now_ms();
+        if !matches!(b.kind, Kind::Start | Kind::Pass | Kind::Fail | Kind::Service) {
+            cfg.emit("block_start", json!({ "block": b.id, "kind": b.kind }));
+        }
         let result: Result<Vec<(String, String)>, String> = match b.kind {
             Kind::Start => Ok(single(cfg.inputs.get(&b.id).cloned().unwrap_or_default())),
             Kind::Pass => {
                 let port = context_inputs(b).next().expect("validated");
-                passed.push((b.id.clone(), input_of(&values, b, port)));
+                let text = input_of(&values, b, port);
+                cfg.emit("pass", json!({ "block": b.id, "tokens": est_tokens(&text) }));
+                passed.push((b.id.clone(), text));
                 continue;
             }
             Kind::Fail | Kind::Service => continue,
@@ -280,14 +471,36 @@ fn run_graph(cfg: &Cfg, p: &Pipeline) -> Result<Vec<(String, String)>, String> {
             }
             Kind::Subsystem => run_subsystem(cfg, b, named_inputs(&values)),
         };
+        let ended = |ok: bool, outputs: serde_json::Value, error: Option<&str>| {
+            if b.kind != Kind::Start {
+                cfg.emit(
+                    "block_end",
+                    json!({ "block": b.id, "kind": b.kind, "ok": ok, "ms": now_ms() - started,
+                            "outputs": outputs, "error": error }),
+                );
+            }
+        };
         match result {
             Ok(outputs) => {
+                let mut sent = serde_json::Map::new();
                 for (port, text) in outputs {
-                    fs::write(cfg.out.join(format!("{}.{port}.md", b.id)), &text).ok();
+                    let file = format!("{}.{port}.md", b.id);
+                    fs::write(cfg.file(&file), &text).ok();
+                    // Where the package goes downstream.
+                    let to: Vec<String> = p
+                        .lines_from(&b.id, &port)
+                        .filter_map(|l| l.ends().map(|(_, (t, tp))| format!("{t}.{tp}")))
+                        .collect();
+                    sent.insert(
+                        port.clone(),
+                        json!({ "tokens": est_tokens(&text), "chars": text.chars().count(), "file": cfg.rel(&file), "to": to }),
+                    );
                     values.insert((b.id.clone(), port), text);
                 }
+                ended(true, sent.into(), None);
             }
             Err(msg) => {
+                ended(false, json!({}), Some(&msg));
                 let fail = b
                     .ports_of(Dir::Out, PortType::Error)
                     .flat_map(|port| p.lines_from(&b.id, &port.name))
@@ -312,6 +525,7 @@ fn run_subsystem(cfg: &Cfg, b: &Block, inputs: Vec<(String, String)>) -> Result<
     let mut inner_cfg = cfg.clone();
     inner_cfg.base = subsystem::base_of(&file);
     inner_cfg.out = cfg.out.join(&b.id);
+    inner_cfg.scope = if cfg.scope.is_empty() { b.id.clone() } else { format!("{}/{}", cfg.scope, b.id) };
     inner_cfg.inputs = inputs.into_iter().collect();
     fs::create_dir_all(&inner_cfg.out).map_err(|e| format!("out dir: {e}"))?;
     let outputs = run_graph(&inner_cfg, &inner)?;
@@ -336,14 +550,27 @@ fn run_step(cfg: &Cfg, b: &Block) -> Result<String, String> {
     log(&format!("[{}] running {}", b.id, argv.join(" ")));
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]).current_dir(&cfg.repo);
-    let out = process::run(&mut cmd, None, cfg.step_timeout, false, &argv[0])?;
+    let start = now_ms();
+    let res = process::run(&mut cmd, None, cfg.step_timeout, false, &argv[0]);
+    let mut ev = json!({ "block": b.id, "argv": argv, "ms": now_ms() - start });
+    let out = match res {
+        Ok(out) => out,
+        Err(e) => {
+            ev["error"] = e.clone().into();
+            cfg.emit("step", ev);
+            return Err(e);
+        }
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !stderr.is_empty() {
+        fs::write(cfg.file(&format!("{}.stderr.txt", b.id)), &stderr).ok();
+    }
+    ev["exit_code"] = out.status.code().into();
+    ev["stdout_chars"] = out.stdout.len().into();
+    ev["stderr_chars"] = stderr.len().into();
+    cfg.emit("step", ev);
     if !out.status.success() {
-        return Err(format!(
-            "{} exited with {}: {}",
-            argv.join(" "),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        return Err(format!("{} exited with {}: {stderr}", argv.join(" "), out.status));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -358,7 +585,7 @@ fn run_agent(
     let ports: Vec<&str> = context_inputs(b).collect();
     let mut round = 0;
     let ctx = loop {
-        let parts: Vec<(String, String)> = ports
+        let parts: Vec<(String, String, String)> = ports
             .iter()
             .map(|port| {
                 let (src, sp) = p.source_of(&b.id, port).expect("validated");
@@ -366,17 +593,32 @@ fn run_agent(
                     .get(&(src.id.clone(), sp.to_string()))
                     .cloned()
                     .unwrap_or_default();
-                (port.to_string(), v)
+                (port.to_string(), format!("{}.{sp}", src.id), v)
             })
             .collect();
         let input = parts
             .iter()
-            .map(|(k, v)| format!("# {k}\n{v}"))
+            .map(|(k, _, v)| format!("# {k}\n{v}"))
             .collect::<Vec<_>>()
             .join("\n\n");
         let total = est_tokens(&input);
-        let over = match build_context(cfg, b, input)? {
-            Ok(ctx) => break ctx,
+        let parts_ev: Vec<_> = parts
+            .iter()
+            .map(|(k, from, v)| json!({ "port": k, "from": from, "tokens": est_tokens(v) }))
+            .collect();
+        let over = match build_context(cfg, b, input, round)? {
+            Ok(ctx) => {
+                cfg.emit(
+                    "context",
+                    json!({
+                        "block": b.id, "round": round, "parts": parts_ev,
+                        "raw_tokens": total, "final_tokens": est_tokens(&ctx.input),
+                        "compacted": est_tokens(&ctx.input) != total,
+                        "file": cfg.rel(&format!("{}.context.md", b.id)),
+                    }),
+                );
+                break ctx;
+            }
             Err(over) => over,
         };
         let producer = ports.iter().rev().find_map(|port| {
@@ -412,21 +654,59 @@ fn run_agent(
             target * 4,
             b.id
         );
+        let before = values.get(&key).cloned().unwrap_or_default();
+        // Keep the version the feedback replaces: `<block>.<port>.v<N>.md`, from v0.
+        let v0 = cfg.file(&format!("{}.{sp}.v0.md", src.id));
+        if !v0.exists() {
+            fs::write(&v0, &before).ok();
+        }
+        let name = format!("{}-feedback{round}", src.id);
         let out = agent(
             cfg,
-            &format!("{}-feedback{round}", src.id),
+            &src.id,
+            Call::Feedback,
+            &name,
             &feedback,
             "",
             &p.tools_of(src),
             Some(&system_path(cfg, src)),
             Some(&sessions[&src.id]),
         )?;
-        fs::write(cfg.out.join(format!("{}.{sp}.md", src.id)), &out.text).ok();
+        fs::write(cfg.file(&format!("{}.{sp}.v{round}.md", src.id)), &out.text).ok();
+        fs::write(cfg.file(&format!("{}.{sp}.md", src.id)), &out.text).ok();
+        cfg.emit(
+            "feedback",
+            json!({
+                "from": src.id, "port": sp, "to": b.id, "round": round, "target": target,
+                "before_tokens": est_tokens(&before), "after_tokens": est_tokens(&out.text),
+                "before": cfg.rel(&format!("{}.{sp}.v{}.md", src.id, round - 1)),
+                "after": cfg.rel(&format!("{}.{sp}.v{round}.md", src.id)),
+            }),
+        );
         values.insert(key, out.text);
         sessions.insert(src.id.clone(), out.session);
     };
+    // Exactly what the agent sees, in one file to read.
+    let system_text = fs::read_to_string(&ctx.system).unwrap_or_default();
+    fs::write(
+        cfg.file(&format!("{}.context.md", b.id)),
+        format!(
+            "<!-- {} context: ~{} tokens system, ~{} prompt, ~{} input, plus ~{} for Claude itself -->\n\n\
+             ## System prompt (appended skills)\n\n{system_text}\n\n## Prompt\n\n{}\n\n## Input (stdin)\n\n{}\n",
+            b.id,
+            est_tokens(&system_text),
+            est_tokens(&ctx.prompt),
+            est_tokens(&ctx.input),
+            cfg.overhead,
+            ctx.prompt,
+            ctx.input
+        ),
+    )
+    .ok();
     let out = agent(
         cfg,
+        &b.id,
+        Call::Task,
         &b.id,
         &ctx.prompt,
         &ctx.input,

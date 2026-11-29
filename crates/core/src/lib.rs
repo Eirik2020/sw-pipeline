@@ -10,6 +10,7 @@ pub mod python;
 pub mod run;
 pub mod signature;
 pub mod subsystem;
+pub mod telemetry;
 pub mod validate;
 pub mod workspace;
 
