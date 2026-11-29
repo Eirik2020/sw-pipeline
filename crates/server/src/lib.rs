@@ -91,7 +91,7 @@ impl Options {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let built = root.join("web/dist");
         let factory = pipeline::factory::Factory::locate(&root);
-        if let Some(Err(e)) = factory.as_ref().map(|f| f.apply_settings()) {
+        if let Some(Err(e)) = factory.as_ref().map(|f| f.apply_settings(None)) {
             eprintln!("sw-server: {e}");
         }
         let pipeline = factory

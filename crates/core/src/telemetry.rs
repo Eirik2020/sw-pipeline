@@ -185,9 +185,10 @@ pub fn call_fields(result: &Value, stats: &StreamStats) -> Value {
     })
 }
 
-/// What the run left in the repository: commits and diff since `base`, and `cargo test`
-/// counts when the repository is a Cargo project and `tests` is set.
-pub fn outcome(dir: &Path, base: Option<&str>, tests: bool, limit: std::time::Duration, out: &Path) -> Value {
+/// What the run left in the repository: commits and diff since `base`, and test counts when
+/// `tests` is set: from `test`, the command and its arguments, or else `cargo test` when the
+/// repository is a Cargo project.
+pub fn outcome(dir: &Path, base: Option<&str>, tests: bool, test: Option<&[String]>, limit: std::time::Duration, out: &Path) -> Value {
     let git = |args: &[&str]| -> Option<String> {
         let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
         o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -214,24 +215,31 @@ pub fn outcome(dir: &Path, base: Option<&str>, tests: bool, limit: std::time::Du
                 .into();
         }
     }
-    if tests && dir.join("Cargo.toml").exists() {
-        v["tests"] = cargo_test(dir, limit, out);
+    let cargo = ["cargo".to_string(), "test".to_string()];
+    match test.filter(|t| !t.is_empty()) {
+        Some(command) if tests => v["tests"] = run_tests(dir, command, limit, out),
+        None if tests && dir.join("Cargo.toml").exists() => v["tests"] = run_tests(dir, &cargo, limit, out),
+        _ => {}
     }
     v
 }
 
-/// Runs `cargo test` in `dir` and counts passed and failed tests across all test binaries.
-fn cargo_test(dir: &Path, limit: std::time::Duration, out: &Path) -> Value {
-    log("[outcome] running cargo test in the result");
+/// Runs the test command in `dir` and counts passed and failed tests across all test binaries,
+/// from cargo's `test result:` lines. `ran` is false when there was none: the tests did not
+/// build or start, so the counts say nothing.
+fn run_tests(dir: &Path, command: &[String], limit: std::time::Duration, out: &Path) -> Value {
+    let shown = command.join(" ");
+    log(&format!("[outcome] running {shown} in the result"));
     let start = now_ms();
-    let mut cmd = std::process::Command::new("cargo");
-    cmd.arg("test").current_dir(dir).env("CARGO_TERM_COLOR", "never");
-    match crate::process::run(&mut cmd, None, limit, false, "cargo test") {
+    let mut cmd = std::process::Command::new(&command[0]);
+    cmd.args(&command[1..]).current_dir(dir).env("CARGO_TERM_COLOR", "never");
+    match crate::process::run(&mut cmd, None, limit, false, &shown) {
         Ok(o) => {
             let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
             fs::write(out.join("outcome-tests.log"), &text).ok();
-            let (mut passed, mut failed, mut ignored) = (0u64, 0u64, 0u64);
+            let (mut passed, mut failed, mut ignored, mut ran) = (0u64, 0u64, 0u64, false);
             for l in text.lines().filter_map(|l| l.trim().strip_prefix("test result: ")) {
+                ran = true;
                 for part in l.split(';') {
                     let mut w = part.split_whitespace().rev();
                     let (Some(what), Some(n)) = (w.next(), w.next()) else { continue };
@@ -244,10 +252,13 @@ fn cargo_test(dir: &Path, limit: std::time::Duration, out: &Path) -> Value {
                     }
                 }
             }
-            json!({ "ok": o.status.success(), "passed": passed, "failed": failed, "ignored": ignored,
-                    "duration_ms": now_ms() - start, "log": "outcome-tests.log" })
+            if !ran {
+                log(&format!("[outcome] {shown} ran no tests: see outcome-tests.log (ISSUE2PR_OUTCOME_TEST sets the command)"));
+            }
+            json!({ "ok": o.status.success(), "ran": ran, "passed": passed, "failed": failed, "ignored": ignored,
+                    "command": shown, "duration_ms": now_ms() - start, "log": "outcome-tests.log" })
         }
-        Err(e) => json!({ "ok": false, "error": e }),
+        Err(e) => json!({ "ok": false, "ran": false, "command": shown, "error": e }),
     }
 }
 
