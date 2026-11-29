@@ -6,6 +6,7 @@ use crate::telemetry::{self, now_ms, Telemetry};
 use crate::model::{Block, Dir, Kind, Pipeline, PortType};
 use crate::validate::{order, validate};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -172,6 +173,7 @@ fn agent(
     cmd.args(["--tools", &base_tools(tools).join(","), "--strict-mcp-config"]);
     cmd.arg("--allowedTools").args(tools);
     otel_env(cfg, &mut cmd, block, name);
+    cmd.envs(block_env(cfg, block));
     let start = now_ms();
     let stream = cfg.file(&format!("{name}.jsonl"));
     let base = json!({
@@ -483,7 +485,9 @@ fn run_graph(cfg: &Cfg, p: &Pipeline) -> Result<Vec<(String, String)>, String> {
             Kind::Agent => run_agent(cfg, p, b, &mut values, &mut sessions).map(single),
             Kind::Function => {
                 log(&format!("[{}] running function {}", b.id, b.source));
-                let vars = input_vars(cfg);
+                let mut vars: Vec<(String, OsString)> =
+                    input_vars(cfg).into_iter().map(|(k, v)| (k, v.into())).collect();
+                vars.extend(block_env(cfg, &b.id));
                 let env = function::Env {
                     cache: &cfg.cache,
                     work: &cfg.out.join(format!("{}-io", b.id)),
@@ -569,11 +573,34 @@ fn input_vars(cfg: &Cfg) -> Vec<(String, String)> {
     vars
 }
 
+/// The variables every block's process gets. PATH starts with the running executable's folder,
+/// so that `issue2pr` in a block is the same build as the runner.
+fn block_env(cfg: &Cfg, block: &str) -> Vec<(String, OsString)> {
+    let wiki = cfg.wiki.as_ref().map_or_else(|| "off".into(), |w| w.clone().into_os_string());
+    let run = cfg.root.file_name().unwrap_or_default().to_os_string();
+    let mut vars: Vec<(String, OsString)> = vec![
+        ("ISSUE2PR_WIKI".into(), wiki),
+        ("ISSUE2PR_RUN".into(), run),
+        ("ISSUE2PR_BLOCK".into(), block.into()),
+    ];
+    let exe = std::env::current_exe().ok();
+    if let Some(dir) = exe.as_deref().and_then(Path::parent) {
+        let old = std::env::var_os("PATH").filter(|p| !p.is_empty());
+        // An empty entry would mean the current folder, so an empty PATH is not split.
+        let rest = old.iter().flat_map(std::env::split_paths);
+        if let Ok(path) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest)) {
+            vars.push(("PATH".into(), path));
+        }
+    }
+    vars
+}
+
 fn run_step(cfg: &Cfg, b: &Block) -> Result<String, String> {
     let argv: Vec<String> = b.command.iter().map(|a| cfg.fill(a)).collect();
     log(&format!("[{}] running {}", b.id, argv.join(" ")));
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]).current_dir(&cfg.repo);
+    cmd.envs(block_env(cfg, &b.id));
     let start = now_ms();
     let res = process::run(&mut cmd, None, cfg.step_timeout, false, &argv[0]);
     let mut ev = json!({ "block": b.id, "argv": argv, "ms": now_ms() - start });
