@@ -2,15 +2,15 @@
 id = "start"
 kind = "start"
 x = 0
-y = 240
+y = 180
 ports = [{ name = "run", dir = "out", type = "context" }]
 
 [[block]]
 id = "fetch-issue"
 kind = "step"
 command = ["gh", "issue", "view", "{n}", "--json", "number,title,body,url"]
-x = 150
-y = 220
+x = 160
+y = 160
 ports = [
   { name = "run", dir = "in", type = "context" },
   { name = "issue", dir = "out", type = "context" },
@@ -22,8 +22,8 @@ id = "research"
 kind = "agent"
 role = "Research this repository for the issue in your input context."
 skills = ["researcher"]
-x = 470
-y = 60
+x = 440
+y = 280
 ports = [
   { name = "issue", dir = "in", type = "context" },
   { name = "research", dir = "out", type = "context" },
@@ -36,8 +36,8 @@ id = "plan"
 kind = "agent"
 role = "Make an implementation plan for the issue in your input context."
 skills = ["planner"]
-x = 860
-y = 200
+x = 800
+y = 180
 ports = [
   { name = "issue", dir = "in", type = "context" },
   { name = "research", dir = "in", type = "context" },
@@ -51,8 +51,8 @@ id = "implement"
 kind = "agent"
 role = "Implement the plan in your input context on branch {branch}, then open a pull request that closes #{n}."
 skills = ["implementer"]
-x = 1260
-y = 200
+x = 1160
+y = 180
 ports = [
   { name = "plan", dir = "in", type = "context" },
   { name = "log", dir = "out", type = "context" },
@@ -66,8 +66,8 @@ ports = [
 id = "verify-pr"
 kind = "step"
 command = ["gh", "pr", "view", "{branch}", "--json", "url", "-q", ".url"]
-x = 1660
-y = 210
+x = 1520
+y = 180
 ports = [
   { name = "after", dir = "in", type = "context" },
   { name = "url", dir = "out", type = "context" },
@@ -77,39 +77,39 @@ ports = [
 [[block]]
 id = "pass"
 kind = "pass"
-x = 1960
-y = 230
+x = 1800
+y = 200
 ports = [{ name = "in", dir = "in", type = "context" }]
 
 [[block]]
 id = "fail"
 kind = "fail"
-x = 1000
-y = 560
+x = 1800
+y = 420
 ports = [{ name = "in", dir = "in", type = "error" }]
 
 [[block]]
 id = "repo-read"
 kind = "service"
 tools = ["Read", "Grep", "Glob"]
-x = 700
-y = -180
+x = 640
+y = -160
 ports = [{ name = "requests", dir = "in", type = "transaction" }]
 
 [[block]]
 id = "repo-write"
 kind = "service"
 tools = ["Edit", "Write", "Bash(git:*)", "Bash(cargo:*)"]
-x = 1200
-y = -180
+x = 1160
+y = -160
 ports = [{ name = "requests", dir = "in", type = "transaction" }]
 
 [[block]]
 id = "github-pr"
 kind = "service"
 tools = ["Bash(gh pr create:*)"]
-x = 1480
-y = -180
+x = 1400
+y = -160
 ports = [{ name = "requests", dir = "in", type = "transaction" }]
 
 [[line]]

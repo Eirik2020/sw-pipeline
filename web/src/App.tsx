@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ReactFlow,
-  Background,
   Controls,
+  ConnectionLineType,
   MarkerType,
   applyNodeChanges,
   applyEdgeChanges,
@@ -12,7 +12,7 @@ import {
   type NodeChange,
 } from "@xyflow/react";
 import { api } from "./api";
-import { BlockNode, type BlockNodeType } from "./BlockNode";
+import { BlockNode, GRID, type BlockNodeType } from "./BlockNode";
 import { Inspector } from "./Inspector";
 import { defaultPorts, type Block, type Kind, type Line, type Pipeline, type PortType } from "./types";
 
@@ -37,9 +37,13 @@ function toEdge(blocks: Block[], l: Line): Edge {
     sourceHandle,
     target,
     targetHandle,
+    type: "step",
     className: `line line-${ty}`,
     label: compacted ? "compact" : undefined,
-    markerEnd: ty === "transaction" ? undefined : { type: MarkerType.ArrowClosed },
+    markerEnd:
+      ty === "transaction"
+        ? undefined
+        : { type: MarkerType.ArrowClosed, width: 14, height: 14, color: ty === "error" ? "#b3261e" : "#000000" },
     data: { type: ty },
   };
 }
@@ -60,6 +64,7 @@ export function App() {
   const [repo, setRepo] = useState(".");
   const [log, setLog] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
+  const [zoom, setZoom] = useState(1);
   const logRef = useRef<HTMLPreElement>(null);
 
   const pipeline = useMemo<Pipeline>(
@@ -190,8 +195,8 @@ export function App() {
       id: `${kind}-${i}`,
       kind,
       ports: defaultPorts(kind),
-      x: 200 + 30 * i,
-      y: 300 + 30 * i,
+      x: 200 + 2 * GRID * i,
+      y: 520 + 2 * GRID * i,
       ...(kind === "agent" ? { role: "", skills: [] } : {}),
       ...(kind === "step" ? { command: [] } : {}),
       ...(kind === "service" ? { tools: [] } : {}),
@@ -237,51 +242,109 @@ export function App() {
 
   const current = blocks.find((b) => b.id === selected);
 
+  const state = running ? "Running" : dirty ? "Unsaved changes" : status;
+
   return (
     <div className="app">
-      <header className="toolbar">
-        <strong className="title">sw-pipeline</strong>
-        <div className="group" role="group" aria-label="Add block">
-          {(["agent", "step", "service", "start", "pass", "fail"] as Kind[]).map((k) => (
-            <button key={k} onClick={() => add(k)}>
-              + {k}
-            </button>
-          ))}
+      <header className="strip">
+        <div className="strip-tabs">
+          <span className="strip-tab active">PIPELINE</span>
+          <span className="strip-title">sw-pipeline</span>
         </div>
-        <div className="group">
-          <button className="primary" onClick={save} disabled={!dirty}>
-            Save
-          </button>
-          <span className="muted status">{dirty ? "Unsaved changes" : status}</span>
+        <div className="strip-body">
+          <section className="strip-section">
+            <div className="strip-tools">
+              <button className="tool" onClick={save} disabled={!dirty}>
+                <span className="tool-icon">▣</span>
+                Save
+              </button>
+            </div>
+            <h4>FILE</h4>
+          </section>
+          <section className="strip-section">
+            <div className="strip-tools" role="group" aria-label="Add block">
+              {(["agent", "step", "service", "start", "pass", "fail"] as Kind[]).map((k) => (
+                <button key={k} className="tool" onClick={() => add(k)} aria-label={`Add ${k} block`}>
+                  <span className={`tool-icon mini kind-${k}`} />+ {k}
+                </button>
+              ))}
+            </div>
+            <h4>LIBRARY</h4>
+          </section>
+          <section className="strip-section">
+            <div className="strip-tools">
+              <div className="fields">
+                <div className="row">
+                  <label htmlFor="run-issue">Issue</label>
+                  <input id="run-issue" value={issue} onChange={(e) => setIssue(e.target.value)} />
+                </div>
+                <div className="row">
+                  <label htmlFor="run-repo">Repo</label>
+                  <input id="run-repo" value={repo} onChange={(e) => setRepo(e.target.value)} />
+                </div>
+              </div>
+              <button
+                id="run-button"
+                className="tool run"
+                disabled={running || errors.length > 0 || !/^\d+$/.test(issue)}
+                onClick={run}
+              >
+                <span className="tool-icon">▶</span>
+                {running ? "Running…" : "Run"}
+              </button>
+            </div>
+            <h4>RUN</h4>
+          </section>
         </div>
       </header>
 
       <main className="body">
-        <div className="canvas">
-          <ReactFlow
-            nodes={nodes}
-            edges={edges}
-            nodeTypes={nodeTypes}
-            onNodesChange={onNodesChange}
-            onEdgesChange={onEdgesChange}
-            onConnect={onConnect}
-            isValidConnection={isValidConnection}
-            onNodeClick={(_, n) => setSelected(n.id)}
-            onPaneClick={() => setSelected(null)}
-            fitView
-            minZoom={0.2}
-          >
-            <Background gap={20} />
-            <Controls />
-          </ReactFlow>
-          <div className="legend">
-            <span><i className="swatch port-context" /> context</span>
-            <span><i className="swatch port-error" /> error</span>
-            <span><i className="swatch port-transaction" /> transaction</span>
+        <div className="work">
+          <div className="canvas">
+            <ReactFlow
+              nodes={nodes}
+              edges={edges}
+              nodeTypes={nodeTypes}
+              onNodesChange={onNodesChange}
+              onEdgesChange={onEdgesChange}
+              onConnect={onConnect}
+              isValidConnection={isValidConnection}
+              onNodeClick={(_, n) => setSelected(n.id)}
+              onPaneClick={() => setSelected(null)}
+              onMove={(_, v) => setZoom(v.zoom)}
+              onInit={(rf) => setZoom(rf.getZoom())}
+              connectionLineType={ConnectionLineType.Step}
+              snapToGrid
+              snapGrid={[GRID, GRID]}
+              fitView
+              minZoom={0.2}
+            >
+              <Controls showInteractive={false} />
+            </ReactFlow>
+            <div className="legend">
+              <span><i className="sample line-context" /> context</span>
+              <span><i className="sample line-error" /> error</span>
+              <span><i className="sample line-transaction" /> transaction</span>
+            </div>
           </div>
+          <section className="dock">
+            <h3>Diagnostics</h3>
+            <pre className="log" ref={logRef}>
+              {log.length === 0 && <div className="muted">No run yet.</div>}
+              {log.map((l, i) => (
+                <div
+                  key={i}
+                  className={l.includes("ERROR") || l.includes("FAIL") ? "err" : l.includes("WARNING") ? "warn" : ""}
+                >
+                  {l}
+                </div>
+              ))}
+            </pre>
+          </section>
         </div>
 
         <aside className="side">
+          <h3 className="side-title">Property Inspector</h3>
           {current ? (
             <Inspector
               key={current.id}
@@ -305,39 +368,16 @@ export function App() {
               </ul>
             )}
           </section>
-
-          <section className="run">
-            <h3>Run</h3>
-            <div className="row">
-              <label htmlFor="run-issue">Issue</label>
-              <input id="run-issue" value={issue} onChange={(e) => setIssue(e.target.value)} />
-            </div>
-            <div className="row">
-              <label htmlFor="run-repo">Repo</label>
-              <input id="run-repo" value={repo} onChange={(e) => setRepo(e.target.value)} />
-            </div>
-            <button
-              className="primary"
-              disabled={running || errors.length > 0 || !/^\d+$/.test(issue)}
-              onClick={run}
-            >
-              {running ? "Running…" : "Run pipeline"}
-            </button>
-            {log.length > 0 && (
-              <pre className="log" ref={logRef}>
-                {log.map((l, i) => (
-                  <div
-                    key={i}
-                    className={l.includes("ERROR") || l.includes("FAIL") ? "err" : l.includes("WARNING") ? "warn" : ""}
-                  >
-                    {l}
-                  </div>
-                ))}
-              </pre>
-            )}
-          </section>
         </aside>
       </main>
+
+      <footer className="statusbar">
+        <span className="status">{state}</span>
+        <span>{Math.round(zoom * 100)}%</span>
+        <span>
+          {blocks.length} blocks, {pipeline.line.length} lines
+        </span>
+      </footer>
     </div>
   );
 }
