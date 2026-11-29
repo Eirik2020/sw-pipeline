@@ -104,6 +104,8 @@ pub struct Transcript {
     pub calls: Vec<Call>,
     pub result: Value,
     pub tools: Vec<String>,
+    /// The folder the agent worked in.
+    pub cwd: String,
     pub start: Option<i64>,
     pub end: Option<i64>,
 }
@@ -122,6 +124,7 @@ pub fn parse_transcript(text: &str) -> Transcript {
         }
         match v["type"].as_str() {
             Some("system") if v["subtype"] == "init" => {
+                t.cwd = v["cwd"].as_str().unwrap_or("").to_string();
                 t.tools = v["tools"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
             }
             Some("assistant") => {
@@ -221,11 +224,16 @@ fn bash_kind(cmd: &str) -> &'static str {
 
 /// The category of a call, from its tool and input.
 pub fn classify(name: &str, input: &Value) -> &'static str {
+    classify_in(name, input, "")
+}
+
+/// As `classify`, with the folder the agent worked in, so edits there count as edits.
+pub fn classify_in(name: &str, input: &Value, cwd: &str) -> &'static str {
     match name {
         "Read" | "Grep" | "Glob" | "LS" => "read",
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
             let p = input["file_path"].as_str().unwrap_or("");
-            let in_repo = !p.starts_with('/') || p.contains("/worktree/");
+            let in_repo = !p.starts_with('/') || p.contains("/worktree/") || (!cwd.is_empty() && p.starts_with(&format!("{}/", cwd.trim_end_matches('/'))));
             if p.ends_with(".pr-body.md") || !in_repo { "scratch" } else { "edit" }
         }
         "Bash" => bash_kind(input["command"].as_str().unwrap_or("")),
@@ -243,12 +251,17 @@ fn expected_failure(c: &Call) -> bool {
 /// with the same range and no edit to it in between, or a command run again with no edit in
 /// between after it succeeded.
 pub fn classify_calls(calls: &mut [Call]) {
+    classify_calls_in(calls, "")
+}
+
+/// As `classify_calls`, with the folder the agent worked in.
+pub fn classify_calls_in(calls: &mut [Call], cwd: &str) {
     let mut edits = 0u32;
     let mut file_edits: HashMap<String, u32> = HashMap::new();
     let mut reads: HashMap<String, u32> = HashMap::new();
     let mut ran: HashMap<String, u32> = HashMap::new();
     for c in calls.iter_mut() {
-        c.category = classify(&c.name, &c.input);
+        c.category = classify_in(&c.name, &c.input, cwd);
         let path = c.input["file_path"].as_str().unwrap_or("").to_string();
         c.waste = if c.denied {
             Some("denied")
@@ -473,7 +486,15 @@ fn research_use(research: &str, plan: &str) -> Value {
 
 /// Plan against the outcome: files, steps, tests, deviations.
 fn plan_vs_outcome(dir: &Path, run: &Value, plan: &str, report: &str) -> Value {
-    let changed: Vec<String> = run["outcome"]["changed"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    let all_changed: Vec<String> = run["outcome"]["changed"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+    // Generated files (chip glue, bindings) are reported apart, so they don't drown the files
+    // an agent wrote by hand.
+    let patterns = generated_patterns(dir, run);
+    let repo = repo_of(dir, run);
+    let head = run["outcome"]["head"].as_str();
+    let (generated, changed): (Vec<String>, Vec<String>) = all_changed.into_iter().partition(|f| {
+        patterns.iter().any(|p| glob(p, f)) || repo.as_deref().zip(head).is_some_and(|(r, h)| has_generated_header(r, h, f))
+    });
     // Files the plan sets out to change: those named on the numbered step lines and on the
     // headings of its test section (other mentions are often "no change to ...").
     let step_lines: Vec<&str> = section(plan, "Steps").into_iter().filter(|l| l.chars().next().is_some_and(|c| c.is_ascii_digit())).collect();
@@ -517,6 +538,10 @@ fn plan_vs_outcome(dir: &Path, run: &Value, plan: &str, report: &str) -> Value {
         .collect();
     let diff = diff_text(dir, run);
     let tests_found: Option<Vec<&String>> = diff.as_ref().map(|d| planned_tests.iter().filter(|t| d.contains(&format!("fn {t}"))).collect());
+    let mut generated_dirs: BTreeMap<String, u32> = BTreeMap::new();
+    for f in &generated {
+        *generated_dirs.entry(f.rsplit_once('/').map_or(".", |(a, _)| a).to_string()).or_default() += 1;
+    }
     let header = crate::telemetry::report_header(report);
     let mut planned_sorted: Vec<String> = planned.iter().cloned().collect();
     planned_sorted.sort();
@@ -525,6 +550,8 @@ fn plan_vs_outcome(dir: &Path, run: &Value, plan: &str, report: &str) -> Value {
         "planned_files": planned_sorted,
         "planned_and_changed": planned_changed,
         "changed_not_planned": unplanned,
+        "generated_files": generated.len(),
+        "generated_dirs": generated_dirs,
         "planned_not_changed": unchanged,
         "plan_steps": steps,
         "reported_step_status": step_status,
@@ -540,12 +567,68 @@ fn plan_vs_outcome(dir: &Path, run: &Value, plan: &str, report: &str) -> Value {
 }
 
 /// The added lines of the run's diff, from the target repository, when it still has the commits.
-fn diff_text(dir: &Path, run: &Value) -> Option<String> {
-    let mut repo = PathBuf::from(run["target"]["path"].as_str()?);
-    if !repo.is_dir() {
-        // The repository may have moved into the factory's `repos/` since the run.
-        repo = dir.parent()?.parent()?.join("repos").join(run["repo"].as_str()?);
+/// The run's target repository, or the factory's `repos/` copy if it has moved there since.
+fn repo_of(dir: &Path, run: &Value) -> Option<PathBuf> {
+    let repo = PathBuf::from(run["target"]["path"].as_str()?);
+    if repo.is_dir() {
+        return Some(repo);
     }
+    let moved = dir.parent()?.parent()?.join("repos").join(run["repo"].as_str()?);
+    moved.is_dir().then_some(moved)
+}
+
+/// `ISSUE2PR_GENERATED`: path patterns of generated files (`*` within a folder, `**` across
+/// folders), from the environment, else the run's `[repos.NAME]` table or the top level of the
+/// factory's `settings.toml`. Lists may be TOML arrays or space- or comma-separated strings.
+pub fn generated_patterns(dir: &Path, run: &Value) -> Vec<String> {
+    let split = |s: &str| s.split(|c: char| c.is_whitespace() || c == ',').filter(|p| !p.is_empty()).map(String::from).collect::<Vec<_>>();
+    let from = |v: &toml::Value| match v {
+        toml::Value::String(s) => split(s),
+        toml::Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    };
+    if let Ok(s) = std::env::var("ISSUE2PR_GENERATED") {
+        return split(&s);
+    }
+    let Some(text) = dir.parent().and_then(|r| r.parent()).and_then(|f| fs::read_to_string(f.join("settings.toml")).ok()) else { return Vec::new() };
+    let Ok(t) = text.parse::<toml::Table>() else { return Vec::new() };
+    let repo = run["repo"].as_str().unwrap_or("");
+    t.get("repos").and_then(|r| r.get(repo)).and_then(|r| r.get("ISSUE2PR_GENERATED")).or(t.get("ISSUE2PR_GENERATED")).map(from).unwrap_or_default()
+}
+
+/// Whether `path` matches `pattern`: `*` matches within one folder, `**` any number of folders.
+pub fn glob(pattern: &str, path: &str) -> bool {
+    fn seg(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => seg(&p[1..], s) || (!s.is_empty() && s[0] != b'/' && seg(p, &s[1..])),
+            (Some(a), Some(b)) if a == b => seg(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    fn parts(p: &[&str], s: &[&str]) -> bool {
+        match p.first() {
+            None => s.is_empty(),
+            Some(&"**") => parts(&p[1..], s) || (!s.is_empty() && parts(p, &s[1..])),
+            Some(x) => !s.is_empty() && seg(x.as_bytes(), s[0].as_bytes()) && parts(&p[1..], &s[1..]),
+        }
+    }
+    let p: Vec<&str> = pattern.trim_start_matches("./").split('/').collect();
+    let s: Vec<&str> = path.split('/').collect();
+    parts(&p, &s)
+}
+
+/// Whether the file's first lines at `head` say it is generated ("@generated", "do not edit",
+/// "generated by", "auto-generated", "code generated").
+fn has_generated_header(repo: &Path, head: &str, path: &str) -> bool {
+    let Ok(o) = std::process::Command::new("git").arg("-C").arg(repo).args(["show", &format!("{head}:{path}")]).output() else { return false };
+    let text = String::from_utf8_lossy(&o.stdout[..o.stdout.len().min(2000)]).to_lowercase();
+    let top: String = text.lines().take(10).collect::<Vec<_>>().join("\n");
+    ["@generated", "do not edit", "generated by", "auto-generated", "autogenerated", "code generated"].iter().any(|m| top.contains(m))
+}
+
+fn diff_text(dir: &Path, run: &Value) -> Option<String> {
+    let repo = repo_of(dir, run)?;
     let base = run["target"]["base_commit"].as_str()?;
     let head = run["outcome"]["head"].as_str()?;
     let o = std::process::Command::new("git").arg("-C").arg(&repo).args(["diff", base, head]).output().ok()?;
@@ -578,7 +661,7 @@ pub fn analyze_run(dir: &Path) -> Option<Value> {
         let ctx_ev = events.iter().find(|e| e["event"] == "context" && e["block"] == name.as_str()).cloned().unwrap_or(Value::Null);
         let tr = parse_transcript(&read(dir, &format!("{name}.jsonl")));
         let mut calls = tr.calls.clone();
-        classify_calls(&mut calls);
+        classify_calls_in(&mut calls, &tr.cwd);
         let wall = run["summary"]["agents"][&name]["duration_ms"].as_i64().or_else(|| Some(tr.end? - tr.start?)).unwrap_or(0);
         let tool_ms: i64 = calls.iter().map(Call::ms).sum();
         // A tool result stays in the context of every later request, so its cost is its size
@@ -1000,7 +1083,13 @@ pub fn report(runs: &[Value], skipped: &[String]) -> String {
                 label(a),
                 format!("{} {}", p["reported_status"].as_str().unwrap_or("-"), p["reported_deviations"]),
                 format!("{} ({})", p["plan_steps"], if steps.is_empty() { "-".into() } else { steps }),
-                list(&p["changed_not_planned"]),
+                {
+                    let l = list(&p["changed_not_planned"]);
+                    match p["generated_files"].as_u64() {
+                        Some(n) if n > 0 => format!("{l} (+{n} generated)"),
+                        _ => l,
+                    }
+                },
                 list(&p["planned_not_changed"]),
                 tests,
                 format!("{}/{}", p["tests_passed"], p["tests_passed"].as_u64().unwrap_or(0) + p["tests_failed"].as_u64().unwrap_or(0)),
@@ -1059,6 +1148,15 @@ pub fn report(runs: &[Value], skipped: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn globs_match_folders() {
+        assert!(glob("src/chips/gen/*", "src/chips/gen/stm32f429ai.rs"));
+        assert!(!glob("src/chips/gen/*", "src/chips/gen/sub/x.rs"));
+        assert!(glob("**/gen/**", "src/chips/gen/sub/x.rs"));
+        assert!(glob("*.lock", "Cargo.lock"));
+        assert!(!glob("src/*.rs", "src/crc/mod.rs"));
+    }
 
     #[test]
     fn parses_times() {

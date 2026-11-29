@@ -167,6 +167,11 @@ fn agent(
     let memory = crate::overhead::memory_tokens(&cfg.repo);
     let estimate = overhead + memory + est_tokens(&system_text) + est_tokens(prompt) + est_tokens(input);
     let mut cmd = Command::new("claude");
+    // The runner's own settings are not the agent's business, and leak into what it runs: a
+    // target that is this tool would run its tests with the runner's skill folder or runs folder.
+    for key in ["ISSUE2PR_SKILLS", "ISSUE2PR_OUT", "ISSUE2PR_PIPELINE"] {
+        cmd.env_remove(key);
+    }
     // Claude Code's scratch files (under $TMPDIR/claude-<uid>/) stay in the run folder.
     let tmp = cfg.root.join("tmp");
     fs::create_dir_all(&tmp).ok();
