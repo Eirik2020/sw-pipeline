@@ -1,0 +1,181 @@
+[[block]]
+id = "start"
+kind = "start"
+x = 0
+y = 240
+ports = [{ name = "run", dir = "out", type = "context" }]
+
+[[block]]
+id = "fetch-issue"
+kind = "step"
+command = ["gh", "issue", "view", "{n}", "--json", "number,title,body,url"]
+x = 150
+y = 220
+ports = [
+  { name = "run", dir = "in", type = "context" },
+  { name = "issue", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+]
+
+[[block]]
+id = "research"
+kind = "agent"
+role = "Research this repository for the issue in your input context."
+skills = ["researcher"]
+x = 470
+y = 60
+ports = [
+  { name = "issue", dir = "in", type = "context" },
+  { name = "research", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+  { name = "repo", dir = "out", type = "transaction" },
+]
+
+[[block]]
+id = "plan"
+kind = "agent"
+role = "Make an implementation plan for the issue in your input context."
+skills = ["planner"]
+x = 860
+y = 200
+ports = [
+  { name = "issue", dir = "in", type = "context" },
+  { name = "research", dir = "in", type = "context" },
+  { name = "plan", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+  { name = "repo", dir = "out", type = "transaction" },
+]
+
+[[block]]
+id = "implement"
+kind = "agent"
+role = "Implement the plan in your input context on branch {branch}, then open a pull request that closes #{n}."
+skills = ["implementer"]
+x = 1260
+y = 200
+ports = [
+  { name = "plan", dir = "in", type = "context" },
+  { name = "log", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+  { name = "repo", dir = "out", type = "transaction" },
+  { name = "edit", dir = "out", type = "transaction" },
+  { name = "github", dir = "out", type = "transaction" },
+]
+
+[[block]]
+id = "verify-pr"
+kind = "step"
+command = ["gh", "pr", "view", "{branch}", "--json", "url", "-q", ".url"]
+x = 1660
+y = 210
+ports = [
+  { name = "after", dir = "in", type = "context" },
+  { name = "url", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+]
+
+[[block]]
+id = "pass"
+kind = "pass"
+x = 1960
+y = 230
+ports = [{ name = "in", dir = "in", type = "context" }]
+
+[[block]]
+id = "fail"
+kind = "fail"
+x = 1000
+y = 560
+ports = [{ name = "in", dir = "in", type = "error" }]
+
+[[block]]
+id = "repo-read"
+kind = "service"
+tools = ["Read", "Grep", "Glob"]
+x = 700
+y = -180
+ports = [{ name = "requests", dir = "in", type = "transaction" }]
+
+[[block]]
+id = "repo-write"
+kind = "service"
+tools = ["Edit", "Write", "Bash(git:*)", "Bash(cargo:*)"]
+x = 1200
+y = -180
+ports = [{ name = "requests", dir = "in", type = "transaction" }]
+
+[[block]]
+id = "github-pr"
+kind = "service"
+tools = ["Bash(gh pr create:*)"]
+x = 1480
+y = -180
+ports = [{ name = "requests", dir = "in", type = "transaction" }]
+
+[[line]]
+from = "start.run"
+to = "fetch-issue.run"
+
+[[line]]
+from = "fetch-issue.issue"
+to = "research.issue"
+
+[[line]]
+from = "fetch-issue.issue"
+to = "plan.issue"
+
+[[line]]
+from = "research.research"
+to = "plan.research"
+
+[[line]]
+from = "plan.plan"
+to = "implement.plan"
+
+[[line]]
+from = "implement.log"
+to = "verify-pr.after"
+
+[[line]]
+from = "verify-pr.url"
+to = "pass.in"
+
+[[line]]
+from = "research.repo"
+to = "repo-read.requests"
+
+[[line]]
+from = "plan.repo"
+to = "repo-read.requests"
+
+[[line]]
+from = "implement.repo"
+to = "repo-read.requests"
+
+[[line]]
+from = "implement.edit"
+to = "repo-write.requests"
+
+[[line]]
+from = "implement.github"
+to = "github-pr.requests"
+
+[[line]]
+from = "fetch-issue.fail"
+to = "fail.in"
+
+[[line]]
+from = "research.fail"
+to = "fail.in"
+
+[[line]]
+from = "plan.fail"
+to = "fail.in"
+
+[[line]]
+from = "implement.fail"
+to = "fail.in"
+
+[[line]]
+from = "verify-pr.fail"
+to = "fail.in"
