@@ -172,7 +172,7 @@ Both use the same backend and the same web editor. The backend only answers requ
 
 - **architect** (skill `architect`) maps the parts of the repository the issue touches, the patterns they follow and the active decisions (ADRs) that bind them, and expands the architecture when the issue needs new structure. It runs the researcher and the concept work as Claude Code subagents (the `subagents` service grants the `Agent` tool), and does the synthesis itself. It is read-only, and can query the wiki and the ADR store (`issue2pr adr query`).
 - **wiki-architect** keeps the cited facts of its report in the wiki, as `wiki-research` does.
-- **adr-gate** stops the run when the architect drafted any ADR: the report starts with `ADRs: N`, and with N above 0 the run fails with every draft in full, before anything is planned. Only the user accepts an ADR. With N = 0 the report goes on unchanged.
+- **adr-gate** (`issue2pr adr gate`) stops the run when the architect drafted any ADR: the report starts with `ADRs: N`, and with N above 0 the drafts are saved in the run folder and the run fails with every draft in full and its approve command, before anything is planned. Only the user accepts an ADR, with `issue2pr adr approve` in their terminal. With N = 0 the report goes on unchanged.
 - **plan** gets the issue and the architecture, and the rest is as in `issue2pr.toml`.
 
 ## Wiki

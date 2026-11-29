@@ -48,13 +48,13 @@ ports = [
 
 [[block]]
 id = "adr-gate"
-kind = "function"
-source = "functions/adr-gate.rs"
+kind = "step"
+command = ["issue2pr", "adr", "gate"]
 x = 960
 y = 280
 ports = [
   { name = "architecture", dir = "in", type = "context" },
-  { name = "out", dir = "out", type = "context" },
+  { name = "architecture-ok", dir = "out", type = "context" },
   { name = "fail", dir = "out", type = "error" },
 ]
 
@@ -191,7 +191,7 @@ from = "fetch-issue.issue"
 to = "plan.issue"
 
 [[line]]
-from = "adr-gate.out"
+from = "adr-gate.architecture-ok"
 to = "plan.architecture"
 
 [[line]]
