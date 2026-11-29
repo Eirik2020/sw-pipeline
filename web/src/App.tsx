@@ -10,6 +10,7 @@ import {
   type Edge,
   type EdgeChange,
   type NodeChange,
+  type ReactFlowInstance,
 } from "@xyflow/react";
 import { api } from "./api";
 import { BlockNode, GRID, type BlockNodeType } from "./BlockNode";
@@ -17,6 +18,16 @@ import { Inspector } from "./Inspector";
 import { defaultPorts, type Block, type Kind, type Line, type Pipeline, type PortType } from "./types";
 
 const nodeTypes = { block: BlockNode };
+
+type Dialog =
+  | { kind: "open"; files: string[] }
+  | { kind: "saveas"; files: string[]; name: string }
+  | { kind: "discard"; what: string; then: () => void };
+
+function withExtension(name: string): string {
+  const n = name.trim();
+  return n === "" || n.endsWith(".toml") ? n : `${n}.toml`;
+}
 
 function portOf(blocks: Block[], end: string) {
   const [b, p] = end.split(".");
@@ -65,6 +76,9 @@ export function App() {
   const [log, setLog] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const [file, setFile] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const rf = useRef<ReactFlowInstance<BlockNodeType, Edge> | null>(null);
   const logRef = useRef<HTMLPreElement>(null);
 
   const pipeline = useMemo<Pipeline>(
@@ -87,16 +101,31 @@ export function App() {
     setEdges(p.line.map((l) => toEdge(p.block, l)));
   }, []);
 
-  useEffect(() => {
-    Promise.all([api.load(), api.skills()])
-      .then(([{ pipeline, errors }, skills]) => {
+  const openFile = useCallback(
+    async (name: string) => {
+      try {
+        const { pipeline, errors } = await api.load(name);
         show(pipeline);
         setErrors(errors);
-        setSkills(skills);
-        setStatus("Loaded");
-      })
+        setFile(name);
+        setSelected(null);
+        setDirty(false);
+        setStatus(`Opened ${name}`);
+        setTimeout(() => rf.current?.fitView(), 50);
+      } catch (e) {
+        setStatus(`Could not open ${name}: ${(e as Error).message}`);
+      }
+    },
+    [show],
+  );
+
+  useEffect(() => {
+    api.skills().then(setSkills).catch(() => {});
+    api
+      .list()
+      .then((l) => openFile(l.default))
       .catch((e) => setStatus(`Could not load the pipeline: ${e.message}`));
-  }, [show]);
+  }, [openFile]);
 
   useEffect(() => {
     if (status === "Loading…") return;
@@ -113,6 +142,8 @@ export function App() {
   const onNodesChange = useCallback((c: NodeChange<BlockNodeType>[]) => {
     setNodes((n) => applyNodeChanges(c, n));
     if (c.some((x) => x.type === "position" || x.type === "remove")) setDirty(true);
+    const gone = c.flatMap((x) => (x.type === "remove" ? [x.id] : []));
+    if (gone.length) setSelected((s) => (s && gone.includes(s) ? null : s));
   }, []);
 
   const onEdgesChange = useCallback((c: EdgeChange[]) => {
@@ -206,22 +237,87 @@ export function App() {
     setDirty(true);
   };
 
-  const save = async () => {
+  const saveTo = async (name: string): Promise<boolean> => {
     try {
-      const r = await api.save(pipeline);
+      const r = await api.save(name, pipeline);
       setErrors(r.errors);
+      setFile(name);
       setDirty(false);
-      setStatus(r.errors.length ? `Saved with ${r.errors.length} problem(s)` : "Saved, pipeline is valid");
+      setDialog(null);
+      setStatus(
+        r.errors.length ? `Saved ${name} with ${r.errors.length} problem(s)` : `Saved ${name}, pipeline is valid`,
+      );
+      return true;
     } catch (e) {
       setStatus(`Save failed: ${(e as Error).message}`);
+      return false;
     }
   };
+
+  const saveAs = async () => {
+    try {
+      const l = await api.list();
+      setDialog({ kind: "saveas", files: l.files, name: file ?? "" });
+    } catch (e) {
+      setStatus(`Could not list pipelines: ${(e as Error).message}`);
+    }
+  };
+
+  const save = () => (file ? saveTo(file) : saveAs());
+
+  /** Runs an action that replaces the diagram, asking first if there are unsaved changes. */
+  const guarded = (what: string, then: () => void) => {
+    if (dirty) setDialog({ kind: "discard", what, then });
+    else then();
+  };
+
+  const newFile = () =>
+    guarded("start a new pipeline", () => {
+      show({ block: [], line: [] });
+      setFile(null);
+      setSelected(null);
+      setDirty(false);
+      setDialog(null);
+      setStatus("New pipeline, not saved yet");
+    });
+
+  const open = () =>
+    guarded("open another pipeline", async () => {
+      try {
+        const l = await api.list();
+        setDialog({ kind: "open", files: l.files });
+      } catch (e) {
+        setDialog(null);
+        setStatus(`Could not list pipelines: ${(e as Error).message}`);
+      }
+    });
+
+  const anySelected = nodes.some((n) => n.selected) || edges.some((e) => e.selected);
+  const deleteSelected = () =>
+    rf.current?.deleteElements({
+      nodes: nodes.filter((n) => n.selected),
+      edges: edges.filter((e) => e.selected),
+    });
+
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        saveRef.current();
+      }
+      if (e.key === "Escape") setDialog(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const run = async () => {
     setLog([]);
     try {
-      if (dirty) await save();
-      const { id } = await api.run(Number(issue), repo);
+      if (!file || (dirty && !(await saveTo(file)))) return;
+      const { id } = await api.run(file, Number(issue), repo);
       setRunning(true);
       const es = api.events(id);
       es.addEventListener("log", (e) => setLog((l) => [...l, (e as MessageEvent).data]));
@@ -249,17 +345,41 @@ export function App() {
       <header className="strip">
         <div className="strip-tabs">
           <span className="strip-tab active">PIPELINE</span>
-          <span className="strip-title">sw-pipeline</span>
+          <span className="strip-title">
+            {file ?? "untitled"}
+            {dirty ? " *" : ""} · sw-pipeline
+          </span>
         </div>
         <div className="strip-body">
           <section className="strip-section">
             <div className="strip-tools">
-              <button className="tool" onClick={save} disabled={!dirty}>
+              <button id="file-new" className="tool" onClick={newFile}>
+                <span className="tool-icon">✚</span>
+                New
+              </button>
+              <button id="file-open" className="tool" onClick={open}>
+                <span className="tool-icon">▤</span>
+                Open
+              </button>
+              <button id="file-save" className="tool" onClick={save} disabled={!dirty && file !== null}>
                 <span className="tool-icon">▣</span>
                 Save
               </button>
+              <button id="file-save-as" className="tool" onClick={saveAs}>
+                <span className="tool-icon">▣</span>
+                Save as
+              </button>
             </div>
             <h4>FILE</h4>
+          </section>
+          <section className="strip-section">
+            <div className="strip-tools">
+              <button id="edit-delete" className="tool" onClick={deleteSelected} disabled={!anySelected}>
+                <span className="tool-icon">✕</span>
+                Delete
+              </button>
+            </div>
+            <h4>EDIT</h4>
           </section>
           <section className="strip-section">
             <div className="strip-tools" role="group" aria-label="Add block">
@@ -286,7 +406,7 @@ export function App() {
               <button
                 id="run-button"
                 className="tool run"
-                disabled={running || errors.length > 0 || !/^\d+$/.test(issue)}
+                disabled={running || !file || errors.length > 0 || !/^\d+$/.test(issue)}
                 onClick={run}
               >
                 <span className="tool-icon">▶</span>
@@ -312,7 +432,11 @@ export function App() {
               onNodeClick={(_, n) => setSelected(n.id)}
               onPaneClick={() => setSelected(null)}
               onMove={(_, v) => setZoom(v.zoom)}
-              onInit={(rf) => setZoom(rf.getZoom())}
+              onInit={(inst) => {
+                rf.current = inst;
+                setZoom(inst.getZoom());
+              }}
+              deleteKeyCode={["Backspace", "Delete"]}
               connectionLineType={ConnectionLineType.Step}
               snapToGrid
               snapGrid={[GRID, GRID]}
@@ -355,7 +479,10 @@ export function App() {
               onDelete={() => remove(current.id)}
             />
           ) : (
-            <p className="muted hint">Select a block to edit it. Drag from a port to another port of the same type to wire them.</p>
+            <p className="muted hint">
+              Select a block to edit it. Drag from a port to another port of the same type to wire them. Select a
+              block or a line and press Delete to remove it.
+            </p>
           )}
 
           <section className={`checks-panel ${errors.length ? "bad" : "good"}`}>
@@ -372,12 +499,88 @@ export function App() {
       </main>
 
       <footer className="statusbar">
-        <span className="status">{state}</span>
+        <span className="status">
+          {file ?? "untitled"}: {state}
+        </span>
         <span>{Math.round(zoom * 100)}%</span>
         <span>
           {blocks.length} blocks, {pipeline.line.length} lines
         </span>
       </footer>
+
+      {dialog && (
+        <div className="modal-back" onClick={() => setDialog(null)}>
+          <div className="modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            {dialog.kind === "open" && (
+              <>
+                <h3>Open pipeline</h3>
+                {dialog.files.length === 0 && <p className="muted">No pipeline files in the folder yet.</p>}
+                <ul className="files">
+                  {dialog.files.map((f) => (
+                    <li key={f}>
+                      <button
+                        className={f === file ? "current" : ""}
+                        onClick={() => {
+                          setDialog(null);
+                          openFile(f);
+                        }}
+                      >
+                        {f}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                <div className="modal-actions">
+                  <button onClick={() => setDialog(null)}>Cancel</button>
+                </div>
+              </>
+            )}
+            {dialog.kind === "saveas" && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const name = withExtension(dialog.name);
+                  if (name) saveTo(name);
+                }}
+              >
+                <h3>Save pipeline as</h3>
+                <label htmlFor="save-name">File name</label>
+                <input
+                  id="save-name"
+                  autoFocus
+                  value={dialog.name}
+                  onChange={(e) => setDialog({ ...dialog, name: e.target.value })}
+                />
+                {dialog.files.includes(withExtension(dialog.name)) && (
+                  <p className="warn-text">{withExtension(dialog.name)} exists and will be overwritten.</p>
+                )}
+                <div className="modal-actions">
+                  <button type="button" onClick={() => setDialog(null)}>
+                    Cancel
+                  </button>
+                  <button id="save-confirm" type="submit" className="default" disabled={!dialog.name.trim()}>
+                    {dialog.files.includes(withExtension(dialog.name)) ? "Overwrite" : "Save"}
+                  </button>
+                </div>
+              </form>
+            )}
+            {dialog.kind === "discard" && (
+              <>
+                <h3>Unsaved changes</h3>
+                <p>
+                  {file ?? "This pipeline"} has unsaved changes. They are lost if you {dialog.what}.
+                </p>
+                <div className="modal-actions">
+                  <button onClick={() => setDialog(null)}>Cancel</button>
+                  <button id="discard-confirm" className="default" onClick={dialog.then}>
+                    Discard changes
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

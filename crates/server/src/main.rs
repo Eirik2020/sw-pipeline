@@ -1,15 +1,19 @@
 //! Headless HTTP backend for the pipeline editor. It knows nothing about any particular frontend:
 //! the contract is the JSON API below plus the pipeline file format.
 //!
-//!   GET  /api/pipeline            the pipeline file as JSON, plus validation errors
-//!   PUT  /api/pipeline            save (always written, errors returned)
+//!   GET  /api/pipelines           pipeline files in the pipeline folder, and the default one
+//!   GET  /api/pipeline?file=NAME  a pipeline file as JSON, plus validation errors
+//!   PUT  /api/pipeline?file=NAME  save, creating the file if needed (always written, errors returned)
 //!   POST /api/validate            validate a pipeline without saving
-//!   GET  /api/chart               Mermaid flowchart of the saved pipeline
+//!   GET  /api/chart?file=NAME     Mermaid flowchart of a saved pipeline
 //!   GET  /api/skills              skill names available to agent blocks
-//!   POST /api/runs                start a run: {"issue": 7, "repo": "/path"}
+//!   POST /api/runs                start a run: {"issue": 7, "repo": "/path", "file": "NAME"}
+//!
+//! NAME is a plain file name inside the pipeline folder (the folder of --pipeline). Without it,
+//! the --pipeline file is used.
 //!   GET  /api/runs/{id}/events    server-sent events: one per log line, then "exit"
 
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
@@ -58,6 +62,18 @@ struct Checked {
 struct RunRequest {
     issue: u64,
     repo: String,
+    file: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    file: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Listing {
+    files: Vec<String>,
+    default: String,
 }
 
 #[derive(Serialize)]
@@ -69,22 +85,74 @@ fn bad(e: impl ToString) -> ApiError {
     (StatusCode::BAD_REQUEST, e.to_string())
 }
 
-fn load(app: &App) -> Result<Pipeline, ApiError> {
-    let text = std::fs::read_to_string(&app.pipeline).map_err(bad)?;
+fn default_name(app: &App) -> String {
+    app.pipeline
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn folder(app: &App) -> PathBuf {
+    match app.pipeline.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// Resolves a file name from a request to a path inside the pipeline folder. Only plain
+/// `name.toml` names are accepted, so a request cannot reach outside that folder.
+fn resolve(app: &App, file: &Option<String>) -> Result<PathBuf, ApiError> {
+    let Some(name) = file else {
+        return Ok(app.pipeline.clone());
+    };
+    let plain = !name.starts_with('.')
+        && name.ends_with(".toml")
+        && name.len() > ".toml".len()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !plain {
+        return Err(bad(format!(
+            "\"{name}\" is not a valid pipeline file name: use letters, digits, - and _, ending in .toml"
+        )));
+    }
+    Ok(folder(app).join(name))
+}
+
+fn load(path: &Path) -> Result<Pipeline, ApiError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("cannot read {}: {e}", path.display())))?;
     Pipeline::from_toml(&text).map_err(bad)
 }
 
-async fn get_pipeline(State(app): State<Shared>) -> Result<Json<Loaded>, ApiError> {
-    let pipeline = load(&app)?;
+async fn list_pipelines(State(app): State<Shared>) -> Json<Listing> {
+    let mut files: Vec<String> = std::fs::read_dir(folder(&app))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".toml") && !n.starts_with('.'))
+        .collect();
+    files.sort();
+    Json(Listing { files, default: default_name(&app) })
+}
+
+async fn get_pipeline(
+    State(app): State<Shared>,
+    Query(q): Query<FileQuery>,
+) -> Result<Json<Loaded>, ApiError> {
+    let pipeline = load(&resolve(&app, &q.file)?)?;
     let errors = validate(&pipeline);
     Ok(Json(Loaded { pipeline, errors }))
 }
 
 async fn put_pipeline(
     State(app): State<Shared>,
+    Query(q): Query<FileQuery>,
     Json(p): Json<Pipeline>,
 ) -> Result<Json<Checked>, ApiError> {
-    std::fs::write(&app.pipeline, p.to_toml()).map_err(bad)?;
+    std::fs::write(resolve(&app, &q.file)?, p.to_toml()).map_err(bad)?;
     Ok(Json(Checked { errors: validate(&p) }))
 }
 
@@ -92,8 +160,11 @@ async fn post_validate(Json(p): Json<Pipeline>) -> Json<Checked> {
     Json(Checked { errors: validate(&p) })
 }
 
-async fn get_chart(State(app): State<Shared>) -> Result<String, ApiError> {
-    Ok(chart::mermaid(&load(&app)?))
+async fn get_chart(
+    State(app): State<Shared>,
+    Query(q): Query<FileQuery>,
+) -> Result<String, ApiError> {
+    Ok(chart::mermaid(&load(&resolve(&app, &q.file)?)?))
 }
 
 async fn get_skills(State(app): State<Shared>) -> Json<Vec<String>> {
@@ -117,13 +188,14 @@ async fn start_run(
     State(app): State<Shared>,
     Json(req): Json<RunRequest>,
 ) -> Result<Json<Started>, ApiError> {
-    let errors = validate(&load(&app)?);
+    let file = resolve(&app, &req.file)?;
+    let errors = validate(&load(&file)?);
     if !errors.is_empty() {
         return Err(bad(format!("pipeline is not valid: {}", errors.join("; "))));
     }
     let mut child = Command::new(cli_binary())
         .arg("--pipeline")
-        .arg(&app.pipeline)
+        .arg(&file)
         .args(["run", &req.issue.to_string(), &req.repo])
         .env("ISSUE2PR_SKILLS", &app.skills)
         .stdout(Stdio::piped())
@@ -222,6 +294,7 @@ async fn main() {
         next: Mutex::new(0),
     });
     let mut router = Router::new()
+        .route("/api/pipelines", get(list_pipelines))
         .route("/api/pipeline", get(get_pipeline).put(put_pipeline))
         .route("/api/validate", post(post_validate))
         .route("/api/chart", get(get_chart))

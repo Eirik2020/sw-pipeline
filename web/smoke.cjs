@@ -1,4 +1,5 @@
 // Browser smoke test of the editor against a running sw-server.
+// Start sw-server on a folder that holds only issue2pr.toml: the test writes copy.toml next to it.
 // Usage: SMOKE_URL=http://127.0.0.1:8787 SMOKE_SHOT=editor.png node smoke.cjs
 const { chromium } = require("playwright");
 
@@ -39,6 +40,56 @@ function check(ok, what) {
   await page.click("text=Delete block");
   await page.waitForSelector("text=Pipeline is valid");
   check(true, "deleting it makes the pipeline valid again");
+
+  const nodes = () => page.locator(".react-flow__node").count();
+  const edges = () => page.locator(".react-flow__edge").count();
+  const settle = () => page.waitForTimeout(300);
+
+  await page.click(".react-flow__pane", { position: { x: 30, y: 30 } });
+  const mid = await page.locator(".react-flow__edge .react-flow__edge-path").first().evaluate((path) => {
+    const p = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM());
+    return { x: p.x, y: p.y };
+  });
+  await page.mouse.click(mid.x, mid.y);
+  await page.keyboard.press("Delete");
+  await settle();
+  check((await edges()) === 16, "the Delete key removes the selected line");
+
+  await page.locator(".react-flow__node", { hasText: "verify-pr" }).first().click();
+  await page.click("#edit-delete");
+  await settle();
+  check((await nodes()) === 10, "the Delete button removes the selected block");
+
+  await page.click("#file-save-as");
+  await page.fill("#save-name", "copy");
+  await page.click("#save-confirm");
+  await page.waitForSelector("text=copy.toml: Saved copy.toml");
+  check(true, "Save as writes a copy under a new name");
+
+  await page.click("#file-open");
+  await page.waitForSelector(".files");
+  check((await page.locator(".files button").count()) === 2, "Open lists both pipeline files");
+  await page.click(".files button:has-text('issue2pr.toml')");
+  await page.waitForSelector("text=issue2pr.toml: Opened issue2pr.toml");
+  await settle();
+  check((await nodes()) === 11 && (await edges()) === 17, "Open loads the original, untouched by the copy");
+
+  await page.click("text=+ agent");
+  await page.click("#file-new");
+  await page.waitForSelector("#discard-confirm");
+  check(true, "New asks before discarding unsaved changes");
+  await page.click("#discard-confirm");
+  await settle();
+  check((await nodes()) === 0, "New gives an empty, untitled pipeline");
+  check(await page.locator("#run-button").isDisabled(), "an unsaved pipeline cannot be run");
+
+  await page.click("#file-open");
+  await page.click(".files button:has-text('issue2pr.toml')");
+  await page.waitForSelector("text=issue2pr.toml: Opened issue2pr.toml");
+  await page.waitForSelector("text=Pipeline is valid");
+
+  const outside = await page.request.get(`${url}/api/pipeline?file=../secret.toml`);
+  check(outside.status() === 400, "the server refuses file names outside the pipeline folder");
 
   await page.click(".react-flow__pane", { position: { x: 30, y: 30 } });
   await page.fill("#run-issue", "7");
