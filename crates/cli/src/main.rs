@@ -1,5 +1,5 @@
 use pipeline::run::{run, Cfg};
-use pipeline::{chart, function, validate, Pipeline};
+use pipeline::{chart, subsystem, validate, Pipeline};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,6 +63,7 @@ fn cfg(issue: u64, repo: &str, pipeline: &Path) -> Cfg {
         .unwrap_or_else(|_| Path::new(&home).join(".issue2pr"))
         .join(format!("{repo_name}-{issue}"));
     fs::create_dir_all(&out).unwrap_or_else(|e| die(&format!("out dir: {e}")));
+    let cache = out.join("../functions");
     Cfg {
         model: env_or("ISSUE2PR_MODEL", "sonnet".to_string()),
         window,
@@ -76,6 +77,7 @@ fn cfg(issue: u64, repo: &str, pipeline: &Path) -> Cfg {
             .map(PathBuf::from)
             .unwrap_or_else(|_| repo_root().join("skills")),
         base: base_of(pipeline),
+        cache,
         issue,
         branch: format!("issue-{issue}"),
     }
@@ -97,7 +99,7 @@ fn main() {
         Some("graph") => print!("{}", chart::mermaid(&p)),
         Some("validate") => {
             let mut errs = validate(&p);
-            errs.extend(function::check(&p, Some(&base_of(&pipeline_path))));
+            errs.extend(subsystem::check_files(&p, Some(&base_of(&pipeline_path))));
             if errs.is_empty() {
                 println!("{} is valid", pipeline_path.display());
             } else {

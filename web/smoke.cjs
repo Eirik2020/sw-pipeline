@@ -159,6 +159,37 @@ function check(ok, what) {
   await page.waitForSelector("text=issue2pr.toml: Opened issue2pr.toml");
   await page.waitForSelector("text=Pipeline is valid");
 
+  await page.click("text=+ subsystem");
+  await page.waitForSelector("text=Created subsystems/subsystem-1.toml");
+  check(fs.existsSync(`${process.env.SMOKE_DIR}/subsystems/subsystem-1.toml`), "a new subsystem block gets an inner pipeline file");
+  await settle();
+  check(!(await page.locator("text=ports do not match").count()), "its ports match the inner pipeline");
+  await node("subsystem-1").dblclick();
+  await page.waitForSelector("text=subsystem-1.toml: Opened subsystem-1.toml");
+  await settle();
+  check((await page.locator(".trail").innerText()).includes("issue2pr.toml"), "double-click opens the subsystem, with a trail back up");
+  check((await nodes()) === 3, "the inner pipeline is shown");
+  await node("output").click();
+  await page.fill("#block-id", "result");
+  await page.click("text=Rename");
+  await page.click(".trail .crumb");
+  await page.waitForSelector("text=issue2pr.toml: Opened issue2pr.toml");
+  check(
+    fs.readFileSync(`${process.env.SMOKE_DIR}/subsystems/subsystem-1.toml`, "utf8").includes('id = "result"'),
+    "going back up saves the inner pipeline",
+  );
+  await page.waitForSelector("text=ports do not match subsystems/subsystem-1.toml");
+  check(true, "the outer pipeline flags ports that no longer match the inner pipeline");
+  await node("subsystem-1").click();
+  await page.click("#fn-sync");
+  await page.waitForSelector("text=Ports of subsystem-1 updated");
+  const subPorts = await page.locator("table.ports tr td:first-child").allInnerTexts();
+  check(subPorts.join(",") === "input,result,fail", "Update ports from pipeline follows the inner start and pass blocks");
+  await page.click("text=Delete block");
+  await page.waitForSelector("text=Pipeline is valid");
+  await page.click("#file-save");
+  await page.waitForSelector("text=Saved issue2pr.toml, pipeline is valid");
+
   await page.click(".react-flow__pane", { position: { x: 30, y: 30 } });
   const mid = await page.locator(".react-flow__edge .react-flow__edge-path").first().evaluate((path) => {
     const p = path.getPointAtLength(path.getTotalLength() / 2).matrixTransform(path.getScreenCTM());

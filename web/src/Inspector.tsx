@@ -11,9 +11,20 @@ interface Props {
   onChange: (b: Block) => void;
   onRename: (oldId: string, newId: string) => void;
   onDelete: () => void;
+  /** Opens a subsystem's inner pipeline in the editor. */
+  onOpenSubsystem: (b: Block) => void;
 }
 
-export function Inspector({ block: b, skills, file, notify, onChange, onRename, onDelete }: Props) {
+export function Inspector({
+  block: b,
+  skills,
+  file,
+  notify,
+  onChange,
+  onRename,
+  onDelete,
+  onOpenSubsystem,
+}: Props) {
   const [id, setId] = useState(b.id);
   const [port, setPort] = useState({ name: "", dir: "in" as Dir, type: "context" as PortType });
   const set = (patch: Partial<Block>) => onChange({ ...b, ...patch });
@@ -32,7 +43,7 @@ export function Inspector({ block: b, skills, file, notify, onChange, onRename, 
   const syncPorts = async () => {
     if (!file) return;
     try {
-      const info = await api.fn(file, source);
+      const info = await (b.kind === "subsystem" ? api.sub(file, source) : api.fn(file, source));
       if (info.problem) return notify(`${source}: ${info.problem}`);
       onChange({ ...b, ports: info.ports });
       notify(`Ports of ${b.id} updated from ${source}`);
@@ -120,6 +131,26 @@ export function Inspector({ block: b, skills, file, notify, onChange, onRename, 
             {file
               ? "The arguments of `pub fn run` are the inputs. Its return value gives the outputs."
               : "Save the pipeline first, so the code file has a folder to live in."}
+          </p>
+        </>
+      )}
+
+      {b.kind === "subsystem" && (
+        <>
+          <label htmlFor="block-source">Inner pipeline (relative to this pipeline file)</label>
+          <input id="block-source" value={source} onChange={(e) => set({ source: e.target.value })} />
+          <div className="row fn-actions">
+            <button id="sub-open" disabled={!file || !source} onClick={() => onOpenSubsystem(b)}>
+              Open subsystem
+            </button>
+            <button id="fn-sync" disabled={!file || !source} onClick={syncPorts}>
+              Update ports from pipeline
+            </button>
+          </div>
+          <p className="muted note">
+            {file
+              ? "Each start block inside is an input, each pass block an output. Double-click the block to open it."
+              : "Save the pipeline first, so the inner pipeline has a folder to live in."}
           </p>
         </>
       )}

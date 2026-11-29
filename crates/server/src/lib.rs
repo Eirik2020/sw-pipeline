@@ -7,6 +7,9 @@
 //!   GET  /api/info                the startup file, and whether system file dialogs are available
 //!   POST /api/dialog              show a system Open or Save dialog: {"mode": "open"|"save", "dir", "name"}
 //!   POST /api/validate?file=PATH  validate a pipeline without saving (PATH locates function code)
+//!   GET  /api/subsystem?file=PATH&source=REL  a subsystem's inner pipeline: path, ports, problems
+//!   POST /api/subsystem           {"action": "create", "file", "source"}: write a starting inner
+//!                                 pipeline if the file is missing
 //!   GET  /api/function?file=PATH&source=REL   a function block's code file: path, ports, problems
 //!   POST /api/function            {"action": "create"|"edit", "file", "source", "id"}: write the
 //!                                 starting template if the file is missing, or open it in VS Code
@@ -34,7 +37,7 @@ use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
-use pipeline::{chart, function, validate, Kind, Pipeline, Port};
+use pipeline::{chart, function, package, subsystem, validate, Kind, Pipeline, Port};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -203,7 +206,7 @@ fn base_of(pipeline: &Path) -> PathBuf {
 /// Every problem with a pipeline. `file` is where it is saved, which locates function code.
 fn check(p: &Pipeline, file: Option<&Path>) -> Vec<String> {
     let mut errors = validate(p);
-    errors.extend(function::check(p, file.map(base_of).as_deref()));
+    errors.extend(subsystem::check_files(p, file.map(base_of).as_deref()));
     errors
 }
 
@@ -371,6 +374,58 @@ fn describe(path: &Path) -> FunctionInfo {
     }
 }
 
+#[derive(Serialize)]
+struct SubsystemInfo {
+    path: String,
+    exists: bool,
+    /// The ports the inner pipeline asks for. Empty when it is missing or cannot be read.
+    ports: Vec<Port>,
+    problem: Option<String>,
+}
+
+/// The inner pipeline of a subsystem block: a `.toml` path relative to the outer pipeline's folder.
+fn subsystem_file(app: &App, file: &Option<String>, source: &str) -> Result<PathBuf, ApiError> {
+    if Path::new(source).extension().is_none_or(|e| e != "toml") {
+        return Err(bad(format!("\"{source}\" is not a pipeline file: the name must end in .toml")));
+    }
+    Ok(base_of(&resolve(app, file)?).join(source))
+}
+
+fn describe_subsystem(path: &Path) -> SubsystemInfo {
+    let inner = subsystem::load(path);
+    SubsystemInfo {
+        path: path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).display().to_string(),
+        exists: path.is_file(),
+        ports: inner.as_ref().map(subsystem::ports).unwrap_or_default(),
+        problem: inner.err(),
+    }
+}
+
+async fn get_subsystem(
+    State(app): State<Shared>,
+    Query(q): Query<FunctionQuery>,
+) -> Result<Json<SubsystemInfo>, ApiError> {
+    Ok(Json(describe_subsystem(&subsystem_file(&app, &q.file, &q.source)?)))
+}
+
+/// Creates the inner pipeline from the starting template if it does not exist yet.
+async fn post_subsystem(
+    State(app): State<Shared>,
+    Json(req): Json<FunctionRequest>,
+) -> Result<Json<SubsystemInfo>, ApiError> {
+    if req.action != "create" {
+        return Err(bad(format!("unknown action \"{}\"", req.action)));
+    }
+    let path = subsystem_file(&app, &req.file, &req.source)?;
+    if !path.exists() {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(bad)?;
+        }
+        std::fs::write(&path, subsystem::template().to_toml()).map_err(bad)?;
+    }
+    Ok(Json(describe_subsystem(&path)))
+}
+
 async fn get_function(
     State(app): State<Shared>,
     Query(q): Query<FunctionQuery>,
@@ -457,17 +512,6 @@ fn library_dir(app: &App, name: &str) -> Result<PathBuf, ApiError> {
     Ok(app.library.join(name))
 }
 
-/// A relative path that stays inside the folder it is joined to.
-fn inside(rel: &str) -> Result<&Path, ApiError> {
-    let path = Path::new(rel);
-    let ok = !rel.is_empty() && path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
-    if ok {
-        Ok(path)
-    } else {
-        Err(bad(format!("\"{rel}\" is not a relative path inside the folder")))
-    }
-}
-
 fn read_entry(dir: &Path) -> Result<Pipeline, ApiError> {
     load(&dir.join(ENTRY))
 }
@@ -499,29 +543,25 @@ async fn put_library(
     if p.blocks.is_empty() {
         return Err(bad("nothing to save: the selection has no blocks"));
     }
-    let mut code: Vec<(String, String)> = Vec::new();
-    for b in p.blocks.iter_mut().filter(|b| b.kind == Kind::Function) {
-        let Some(_) = &q.file else {
-            return Err(bad(format!(
-                "{}: save the pipeline first, so the block's code file can be found",
-                b.id
-            )));
-        };
-        let from = base_of(&resolve(&app, &q.file)?).join(inside(&b.source)?);
-        let text = std::fs::read_to_string(&from)
-            .map_err(|e| bad(format!("{}: cannot read its code {}: {e}", b.id, from.display())))?;
-        b.source = format!("functions/{}.rs", b.id);
-        code.push((b.source.clone(), text));
-    }
+    let refers = p.blocks.iter().any(|b| matches!(b.kind, Kind::Function | Kind::Subsystem));
+    let from = match &q.file {
+        Some(_) => base_of(&resolve(&app, &q.file)?),
+        None if refers => {
+            return Err(bad("save the pipeline first, so the files its blocks refer to can be found"))
+        }
+        None => PathBuf::from("."),
+    };
 
     std::fs::create_dir_all(&app.library).map_err(bad)?;
     let staging = app.library.join(format!(".{name}.saving"));
     let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(staging.join("functions")).map_err(bad)?;
-    for (rel, text) in &code {
-        std::fs::write(staging.join(rel), text).map_err(bad)?;
+    std::fs::create_dir_all(&staging).map_err(bad)?;
+    let packed = package::copy_files(&mut p, &from, &staging)
+        .and_then(|_| std::fs::write(staging.join(ENTRY), p.to_toml()).map_err(|e| e.to_string()));
+    if let Err(e) = packed {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(bad(e));
     }
-    std::fs::write(staging.join(ENTRY), p.to_toml()).map_err(bad)?;
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(bad)?;
     }
@@ -552,35 +592,20 @@ async fn insert_library(
     }
 
     let mut out = entry.clone();
-    let mut written: Vec<PathBuf> = Vec::new();
-    for b in out.blocks.iter_mut() {
-        let id = ids[&b.id].clone();
-        if b.kind == Kind::Function {
-            let Some(_) = &req.file else {
-                return Err(bad("save the pipeline first: the block's code needs a folder to go in"));
-            };
-            let text = std::fs::read_to_string(dir.join(inside(&b.source)?)).map_err(|e| {
-                bad(format!("library entry \"{name}\" is missing the code of {}: {e}", b.id))
-            })?;
-            let base = base_of(&resolve(&app, &req.file)?);
-            let mut rel = format!("functions/{id}.rs");
-            let mut i = 2;
-            while base.join(&rel).exists() {
-                rel = format!("functions/{id}-{i}.rs");
-                i += 1;
-            }
-            let to = base.join(&rel);
-            std::fs::create_dir_all(to.parent().expect("has a folder")).map_err(bad)?;
-            if let Err(e) = std::fs::write(&to, text) {
-                for f in &written {
-                    let _ = std::fs::remove_file(f);
-                }
-                return Err(bad(format!("cannot write {}: {e}", to.display())));
-            }
-            written.push(to);
-            b.source = rel;
+    let refers = out.blocks.iter().any(|b| matches!(b.kind, Kind::Function | Kind::Subsystem));
+    if refers {
+        let Some(_) = &req.file else {
+            return Err(bad("save the pipeline first: the block's files need a folder to go in"));
+        };
+        for b in out.blocks.iter_mut() {
+            b.id = ids[&b.id].clone();
         }
-        b.id = id;
+        let base = base_of(&resolve(&app, &req.file)?);
+        package::copy_files(&mut out, &dir, &base).map_err(bad)?;
+    } else {
+        for b in out.blocks.iter_mut() {
+            b.id = ids[&b.id].clone();
+        }
     }
     let rename = |end: &str| -> String {
         match end.split_once('.') {
@@ -711,6 +736,7 @@ pub async fn start(opts: Options) -> std::io::Result<(SocketAddr, JoinHandle<()>
         .route("/api/pipeline", get(get_pipeline).put(put_pipeline))
         .route("/api/validate", post(post_validate))
         .route("/api/function", get(get_function).post(post_function))
+        .route("/api/subsystem", get(get_subsystem).post(post_subsystem))
         .route("/api/chart", get(get_chart))
         .route("/api/skills", get(get_skills))
         .route("/api/library", get(get_library))

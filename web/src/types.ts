@@ -1,6 +1,6 @@
 // Mirrors crates/core/src/model.rs. The pipeline file is the source of truth; this is only its JSON shape.
 
-export type Kind = "start" | "step" | "agent" | "function" | "service" | "pass" | "fail";
+export type Kind = "start" | "step" | "agent" | "function" | "subsystem" | "service" | "pass" | "fail";
 export type Dir = "in" | "out";
 export type PortType = "context" | "error" | "transaction";
 
@@ -17,7 +17,8 @@ export interface Block {
   skills?: string[];
   command?: string[];
   tools?: string[];
-  /** Function blocks: the Rust file with the block's code, relative to the pipeline file. */
+  /** Function blocks: the Rust file with the block's code. Subsystem blocks: the inner pipeline's
+   *  file. Relative to the pipeline file's folder. */
   source?: string;
   ports: Port[];
   x: number;
@@ -62,6 +63,12 @@ export function defaultPorts(kind: Kind): Port[] {
       return [
         { name: "input", dir: "in", type: "context" },
         { name: "out", dir: "out", type: "context" },
+        { name: "fail", dir: "out", type: "error" },
+      ];
+    case "subsystem":
+      return [
+        { name: "input", dir: "in", type: "context" },
+        { name: "output", dir: "out", type: "context" },
         { name: "fail", dir: "out", type: "error" },
       ];
     case "service":

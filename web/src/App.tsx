@@ -106,6 +106,8 @@ export function App() {
   const [native, setNative] = useState(false);
   // Bumped when files outside the editor may have changed, to check function code again.
   const [recheck, setRecheck] = useState(0);
+  // The pipelines above the open one, when it was opened as a subsystem. Outermost first.
+  const [parents, setParents] = useState<string[]>([]);
   const rf = useRef<ReactFlowInstance<BlockNodeType, Edge> | null>(null);
   const logRef = useRef<HTMLPreElement>(null);
 
@@ -272,7 +274,18 @@ export function App() {
       ...(kind === "step" ? { command: [] } : {}),
       ...(kind === "service" ? { tools: [] } : {}),
       ...(kind === "function" ? { source: `functions/${kind}-${i}.rs` } : {}),
+      ...(kind === "subsystem" ? { source: `subsystems/${kind}-${i}.toml` } : {}),
     };
+    if (kind === "subsystem" && file) {
+      // Start the block with a working inner pipeline: one input passed to one output.
+      api
+        .subCreate(file, b.source!)
+        .then(() => {
+          setStatus(`Created ${b.source}`);
+          setRecheck((n) => n + 1);
+        })
+        .catch((e) => setStatus(`Could not create ${b.source}: ${e.message}`));
+    }
     if (kind === "function" && file) {
       // Start the block with a working code file, so it can be wired and run straight away.
       api
@@ -428,7 +441,34 @@ export function App() {
       return;
     }
     setDialog(null);
-    if (await openFile(path)) setStatus(`Created ${base(path)}`);
+    if (await openFile(path)) {
+      setParents([]);
+      setStatus(`Created ${base(path)}`);
+    }
+  };
+
+  /** Opens a subsystem's inner pipeline, remembering where to go back up to. */
+  const openSubsystem = async (b: Block) => {
+    if (!file || !b.source) return;
+    let path: string;
+    try {
+      const info = await api.sub(file, b.source);
+      if (!info.exists) return setStatus(`${b.source} does not exist`);
+      path = info.path;
+    } catch (e) {
+      return setStatus((e as Error).message);
+    }
+    // Like stepping into a subsystem in Simulink, this never loses work: the outer pipeline is
+    // saved first.
+    const from = file;
+    if (dirty && !(await saveTo(from))) return;
+    if (await openFile(path)) setParents((ps) => [...ps, from]);
+  };
+
+  /** Goes back to the pipeline at `depth` in the trail above the open one. */
+  const goUp = async (depth: number) => {
+    if (dirty && file && !(await saveTo(file))) return;
+    if (await openFile(parents[depth])) setParents((ps) => ps.slice(0, depth));
   };
 
   const newFile = () =>
@@ -444,7 +484,7 @@ export function App() {
       if (!native) return setDialog({ kind: "open" });
       setDialog(null);
       const path = await pickNative("open");
-      if (path) await openFile(path);
+      if (path && (await openFile(path))) setParents([]);
     });
 
   const anySelected = nodes.some((n) => n.selected) || edges.some((e) => e.selected);
@@ -552,7 +592,7 @@ export function App() {
           </section>
           <section className="strip-section">
             <div className="strip-tools" role="group" aria-label="Add block">
-              {(["agent", "step", "function", "service", "start", "pass", "fail"] as Kind[]).map((k) => (
+              {(["agent", "step", "function", "subsystem", "service", "start", "pass", "fail"] as Kind[]).map((k) => (
                 <button key={k} className="tool" onClick={() => add(k)} aria-label={`Add ${k} block`}>
                   <span className={`tool-icon mini kind-${k}`} />+ {k}
                 </button>
@@ -594,6 +634,19 @@ export function App() {
       <main className="body">
         <div className="work">
           <div className="canvas">
+            {parents.length > 0 && (
+              <nav className="trail" aria-label="Subsystem trail">
+                {parents.map((p, i) => (
+                  <span key={p}>
+                    <button className="crumb" onClick={() => goUp(i)} title={p}>
+                      {base(p)}
+                    </button>
+                    <span className="sep">›</span>
+                  </span>
+                ))}
+                <strong title={file ?? undefined}>{file ? base(file) : "untitled"}</strong>
+              </nav>
+            )}
             <ReactFlow
               nodes={nodes}
               edges={edges}
@@ -603,6 +656,10 @@ export function App() {
               onConnect={onConnect}
               isValidConnection={isValidConnection}
               onNodeClick={(_, n) => setSelected(n.id)}
+              onNodeDoubleClick={(_, n) => {
+                if (n.data.block.kind === "subsystem") openSubsystem(n.data.block);
+              }}
+              zoomOnDoubleClick={false}
               onPaneClick={() => setSelected(null)}
               onMove={(_, v) => setZoom(v.zoom)}
               onInit={(inst) => {
@@ -652,6 +709,7 @@ export function App() {
               onChange={updateBlock}
               onRename={rename}
               onDelete={() => remove(current.id)}
+              onOpenSubsystem={openSubsystem}
             />
           ) : (
             <p className="muted hint">
@@ -769,7 +827,7 @@ export function App() {
                 onPick={(path) => {
                   if (dialog.kind === "open") {
                     setDialog(null);
-                    openFile(path);
+                    openFile(path).then((ok) => ok && setParents([]));
                   } else if (dialog.kind === "new") {
                     createAt(path);
                   } else {

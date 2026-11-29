@@ -14,6 +14,7 @@ pub fn mermaid(p: &Pipeline) -> String {
             Kind::Start => format!("  {n}([\"{}\"])\n", b.id),
             Kind::Pass => format!("  {n}([\"{}\"]):::pass\n", b.id),
             Kind::Fail => format!("  {n}([\"{}\"]):::fail\n", b.id),
+            Kind::Subsystem => format!("  {n}[[\"<b>{}</b><br/>{}\"]]\n", b.id, b.source),
             Kind::Function => format!("  {n}[\"<b>{}</b><br/>fn {}\"]\n", b.id, b.source),
             Kind::Step => format!("  {n}[\"<b>{}</b><br/>{}\"]\n", b.id, b.command.join(" ")),
             Kind::Service => format!(

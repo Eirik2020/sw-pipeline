@@ -1,4 +1,5 @@
 use crate::function;
+use crate::subsystem;
 use crate::model::{Block, Dir, Kind, Pipeline, PortType};
 use crate::validate::{order, validate};
 use std::collections::HashMap;
@@ -10,6 +11,7 @@ use std::process::{Command, Stdio};
 const COMPACT_TOOLS: &[&str] = &["Read", "Grep", "Glob"];
 const MAX_FEEDBACK: usize = 2;
 
+#[derive(Clone)]
 pub struct Cfg {
     pub model: String,
     pub window: usize,
@@ -22,6 +24,8 @@ pub struct Cfg {
     pub skills: PathBuf,
     /// Folder of the pipeline file. Function blocks find their code relative to it.
     pub base: PathBuf,
+    /// Where compiled function blocks are kept between runs.
+    pub cache: PathBuf,
     pub issue: u64,
     pub branch: String,
 }
@@ -218,15 +222,29 @@ fn context_inputs(b: &Block) -> impl Iterator<Item = &str> {
 /// Runs the pipeline. Ok(pass output) or Err(message delivered to the fail block).
 pub fn run(cfg: &Cfg, p: &Pipeline) -> Result<String, String> {
     let mut errs = validate(p);
-    errs.extend(function::check(p, Some(&cfg.base)));
+    errs.extend(subsystem::check_files(p, Some(&cfg.base)));
     if !errs.is_empty() {
         return Err(format!("pipeline is not valid:\n  {}", errs.join("\n  ")));
     }
+    let inputs: HashMap<String, String> = p
+        .blocks
+        .iter()
+        .filter(|b| b.kind == Kind::Start)
+        .map(|b| (b.id.clone(), format!("issue #{}", cfg.issue)))
+        .collect();
+    let outputs = run_graph(cfg, p, &inputs)?;
+    Ok(outputs.into_iter().map(|(_, v)| v).collect::<Vec<_>>().join("\n"))
+}
+
+/// Runs a validated pipeline. `inputs` is what each start block hands on, by start block id.
+/// Returns what reached each pass block, by pass block id, in pipeline order.
+fn run_graph(cfg: &Cfg, p: &Pipeline, inputs: &HashMap<String, String>) -> Result<Vec<(String, String)>, String> {
     precheck(cfg, p)?;
     let order = order(p)?;
 
     let mut values: HashMap<(String, String), String> = HashMap::new();
     let mut sessions: HashMap<String, String> = HashMap::new();
+    let mut passed: Vec<(String, String)> = Vec::new();
 
     let input_of = |values: &HashMap<(String, String), String>, b: &Block, port: &str| -> String {
         let (src, sp) = p.source_of(&b.id, port).expect("validated");
@@ -243,32 +261,36 @@ pub fn run(cfg: &Cfg, p: &Pipeline) -> Result<String, String> {
             .next()
             .map(|port| port.name.clone());
         let single = |text: String| out_port.clone().map(|port| (port, text)).into_iter().collect();
+        let named_inputs = |values: &HashMap<(String, String), String>| -> Vec<(String, String)> {
+            context_inputs(b)
+                .map(|port| (port.to_string(), input_of(values, b, port)))
+                .collect()
+        };
         let result: Result<Vec<(String, String)>, String> = match b.kind {
-            Kind::Start => Ok(single(format!("issue #{}", cfg.issue))),
+            Kind::Start => Ok(single(inputs.get(&b.id).cloned().unwrap_or_default())),
             Kind::Pass => {
                 let port = context_inputs(b).next().expect("validated");
-                return Ok(input_of(&values, b, port));
+                passed.push((b.id.clone(), input_of(&values, b, port)));
+                continue;
             }
             Kind::Fail | Kind::Service => continue,
             Kind::Step => run_step(cfg, b).map(single),
             Kind::Agent => run_agent(cfg, p, b, &mut values, &mut sessions).map(single),
             Kind::Function => {
-                let inputs: Vec<(String, String)> = context_inputs(b)
-                    .map(|port| (port.to_string(), input_of(&values, b, port)))
-                    .collect();
                 log(&format!("[{}] running function {}", b.id, b.source));
                 let vars = [
                     ("ISSUE2PR_ISSUE", cfg.issue.to_string()),
                     ("ISSUE2PR_BRANCH", cfg.branch.clone()),
                 ];
                 let env = function::Env {
-                    cache: &cfg.out.join("../functions"),
+                    cache: &cfg.cache,
                     work: &cfg.out.join(format!("{}-io", b.id)),
                     cwd: &cfg.repo,
                     vars: &vars,
                 };
-                function::run(&env, &function::path(&cfg.base, b), &inputs)
+                function::run(&env, &function::path(&cfg.base, b), &named_inputs(&values))
             }
+            Kind::Subsystem => run_subsystem(cfg, b, named_inputs(&values)),
         };
         match result {
             Ok(outputs) => {
@@ -287,7 +309,25 @@ pub fn run(cfg: &Cfg, p: &Pipeline) -> Result<String, String> {
             }
         }
     }
-    Err("run ended without reaching a pass block".into())
+    if passed.is_empty() {
+        return Err("run ended without reaching a pass block".into());
+    }
+    Ok(passed)
+}
+
+/// Runs a subsystem's inner pipeline: its inputs feed the start blocks of the same name, and
+/// its pass blocks become its outputs. Its artifacts go in a folder named after the block.
+fn run_subsystem(cfg: &Cfg, b: &Block, inputs: Vec<(String, String)>) -> Result<Vec<(String, String)>, String> {
+    let file = subsystem::path(&cfg.base, b);
+    let inner = subsystem::load(&file)?;
+    log(&format!("[{}] entering subsystem {}", b.id, b.source));
+    let mut inner_cfg = cfg.clone();
+    inner_cfg.base = subsystem::base_of(&file);
+    inner_cfg.out = cfg.out.join(&b.id);
+    fs::create_dir_all(&inner_cfg.out).map_err(|e| format!("out dir: {e}"))?;
+    let outputs = run_graph(&inner_cfg, &inner, &inputs.into_iter().collect())?;
+    log(&format!("[{}] leaving subsystem {}", b.id, b.source));
+    Ok(outputs)
 }
 
 fn run_step(cfg: &Cfg, b: &Block) -> Result<String, String> {
