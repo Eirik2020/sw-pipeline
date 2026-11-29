@@ -12,11 +12,22 @@ pub struct Output {
     pub stderr: Vec<u8>,
 }
 
-fn drain<R: Read + Send + 'static>(r: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+/// Reads `r` to the end. With `tee`, also writes each chunk there as it arrives, so the file
+/// holds everything up to the moment a hung process is stopped.
+fn drain<R: Read + Send + 'static>(r: Option<R>, mut tee: Option<std::fs::File>) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut r) = r {
-            let _ = r.read_to_end(&mut buf);
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(f) = tee.as_mut() {
+                    let _ = f.write_all(&chunk[..n]);
+                }
+            }
         }
         buf
     })
@@ -43,6 +54,22 @@ pub fn run(
     inherit_stderr: bool,
     what: &str,
 ) -> Result<Output, String> {
+    run_tee(cmd, input, limit, inherit_stderr, what, None)
+}
+
+/// `run`, also copying stdout into the file `tee` as it arrives.
+pub fn run_tee(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+    limit: Duration,
+    inherit_stderr: bool,
+    what: &str,
+    tee: Option<&std::path::Path>,
+) -> Result<Output, String> {
+    let tee = match tee {
+        Some(p) => Some(std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?),
+        None => None,
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -60,8 +87,8 @@ pub fn run(
             let _ = stdin.write_all(&input);
         });
     }
-    let out = drain(child.stdout.take());
-    let err = drain(child.stderr.take());
+    let out = drain(child.stdout.take(), tee);
+    let err = drain(child.stderr.take(), None);
     let start = Instant::now();
     let status = loop {
         match child.try_wait().map_err(|e| format!("{what}: {e}"))? {

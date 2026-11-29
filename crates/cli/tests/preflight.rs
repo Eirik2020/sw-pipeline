@@ -139,5 +139,8 @@ fn every_run_gets_its_own_artifact_folder() {
     for _ in 0..3 {
         assert_eq!(cli(&dir, &dir.join("mine"), &[]).0, 0);
     }
-    assert_eq!(std::fs::read_dir(dir.join("out")).unwrap().filter(|e| e.as_ref().unwrap().file_name() != "functions").count(), 3);
+    let runs = std::fs::read_dir(dir.join("out")).unwrap().filter(|e| e.as_ref().unwrap().path().is_dir() && e.as_ref().unwrap().file_name() != "functions");
+    assert_eq!(runs.count(), 3);
+    let index = std::fs::read_to_string(dir.join("out/runs.jsonl")).unwrap();
+    assert_eq!(index.lines().count(), 3, "one runs.jsonl line per run");
 }

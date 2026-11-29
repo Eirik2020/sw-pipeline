@@ -24,7 +24,7 @@ See [docs/design.md](docs/design.md) for the decisions behind it.
 - **Blocks:** `start`, `step` (a command), `agent` (job role + skills), `function` (Rust or Python code), `subsystem` (another pipeline), `service` (grants tools), `pass`, `fail`.
 - **Ports:** name + direction (`in`/`out`) + type: `context` (data), `error` (failure) or `transaction` (request/response).
 - **Lines** run from an `out` port to an `in` port of the same type.
-- **An agent's tools** are exactly the tools of the services its transaction ports are wired to.
+- **An agent's tools** are exactly the tools of the services its transaction ports are wired to. The runner passes them as `--tools` (built-in tools available) and `--allowedTools` (approved in advance), with `--strict-mcp-config`, so no other tool and no MCP server or connector is there.
 - **A valid pipeline** has at least one start, a pass and a fail. Every port is wired (a start block may be left unwired when only placeholders use it), the types match, a transaction has one responder, every pass is reachable from a start, and every `{name}` placeholder names an input.
 
 ## A pipeline is a function
@@ -115,7 +115,7 @@ A rerun of the same issue replaces the earlier attempt: the implementer resets b
 
 A hung agent or command is stopped after its timeout (see Settings), with everything it started, and the run fails with an ERROR.
 
-Inputs can be given by position (`issue2pr run 123`) or by name (`--issue 123` or `--issue=123`). `--repo DIR` sets the folder the blocks run in (default: the current folder). One output prints as it is, several print under `## name` headings, and `--json` prints them as one JSON object. Artifacts go to `~/.issue2pr/<repo>-<pipeline>-<time>/` (or under `ISSUE2PR_OUT`).
+Inputs can be given by position (`issue2pr run 123`) or by name (`--issue 123` or `--issue=123`). `--repo DIR` sets the folder the blocks run in (default: the current folder). One output prints as it is, several print under `## name` headings, and `--json` prints them as one JSON object. Artifacts go to `~/.issue2pr/<repo>-<pipeline>-<time>/` (or under `ISSUE2PR_OUT`). See Telemetry for what a run records.
 
 Validate the pipeline, or print it as a Mermaid flowchart:
 ```
@@ -153,6 +153,42 @@ Editor in a browser tab instead, with no extra packages. The file dialogs are th
 
 Both use the same backend and the same web editor. The backend only answers requests addressed to localhost, and it only reads and writes `.toml` files.
 
+## Telemetry
+
+Every run records what happened in its artifact folder, so runs can be analysed and compared afterwards. Nothing extra needs to be switched on.
+
+| File | What it holds |
+|---|---|
+| `run.log` | Every `issue2pr:` log line of the run. |
+| `events.jsonl` | One JSON object per event, written as it happens, so a stopped run keeps what it got to. Events: `block_start`, `block_end` (time, outputs with sizes and where each goes downstream), `step` (command, exit code, time), `agent_call`, `context`, `compaction`, `feedback`, `pass`. |
+| `run.json` | The summary: result, timing, inputs, model, settings, the sw-pipeline commit, the pipeline file's git hash, the target's remote and base commit, per-agent totals, every block, and the outcome. |
+| `<call>.jsonl` | Every message of one agent call, from `claude --output-format stream-json`: each tool call and result, and each request's token usage. `<call>.json` is the final result message. |
+| `<call>.prompt.md`, `<call>.stdin.md`, `<call>.out.md` | What each agent call was asked, what it got on stdin, and its answer. Calls are named after the block, plus `-compactN` or `-feedbackN`. |
+| `<agent>.context.md` | Exactly what an agent saw: the appended skills, the prompt and the input, with token estimates. |
+| `<agent>.input.raw.md` | The agent's input before compaction (`.roundN` after a feedback round). `<agent>-compactN.out.md` is the input after each compaction. |
+| `<block>.<port>.md` | The package a block sent downstream. After a feedback round, `<block>.<port>.v0.md` is the original and `.vN.md` each rewrite. |
+| `<step>.stderr.txt` | A step's stderr, when there was any. |
+| `outcome-tests.log` | `cargo test` output of the result (see below). |
+
+An `agent_call` event has the call's turns, time, token usage, list-price cost (nothing is billed per token on a subscription login), permission denials and what was denied, the tools and MCP servers the session started with, tool calls by tool, failed tool results, the context of each model request (`contexts`, `first_context`, `peak_context`), and the start-of-task estimate next to the real first context (`est`, `est_vs_real`). That shows how good the context check is.
+
+The implementer ends with a report: a `Status: done | partial | blocked` line and a `Deviations: N` line, then the PR, each plan step as done, changed or skipped, every deviation from the plan with its reason, verification results and open issues. The report is the `implement.log` package. Any agent's final answer that starts with those two lines has them recorded as `report` in its `agent_call` event, and the last one becomes `last_report` in `run.json` and the status column of `issue2pr report`.
+
+After the run, the outcome is measured in the result before the worktree is removed: commits and diff since the base commit, the changed files, and for a Cargo project the `cargo test` pass and fail counts (`ISSUE2PR_OUTCOME_TESTS=0` turns that off). A PR URL in the outputs becomes `pr_url`.
+
+Each run also appends one line to `~/.issue2pr/runs.jsonl` (under `ISSUE2PR_OUT`). Two commands read it:
+
+```
+./target/release/issue2pr report
+```
+```
+./target/release/issue2pr harvest
+```
+
+`report` prints a table of the last runs (`--last N`, `--json`): result, time, turns per agent, peak context, estimate-to-real ratio, permission denials, compactions and feedback rounds, diff, tests and the PR, with averages below. `harvest` asks `gh` for the current state of each run's PR and saves it as `pr.json` in the run folder: open, merged or closed, merge time, reviews, comments, commits and CI checks. Merged and closed PRs are skipped unless `--all` is given. `report` shows what `harvest` found.
+
+Claude Code's own OpenTelemetry export can be switched on as well: with `ISSUE2PR_OTEL_ENDPOINT` set to an OTLP collector (for example `http://localhost:4317`), every agent call sends Claude Code's metrics and events there. Each one is tagged with `issue2pr.run`, `issue2pr.block` and `issue2pr.call`, which also happens when `CLAUDE_CODE_ENABLE_TELEMETRY=1` is set by hand.
+
 ## Tests
 
 Rust tests (validation, and end-to-end runs against stub `claude` and `gh` scripts, with no model calls):
@@ -173,7 +209,7 @@ cd web && SMOKE_URL=http://127.0.0.1:8787 node smoke.cjs
 | `ISSUE2PR_MODEL` | `sonnet` | Model for every agent |
 | `ISSUE2PR_WINDOW` | 1000000 | Context window in tokens |
 | `ISSUE2PR_RATIO` | 0.4 | Maximum share of the window occupied at the start of a task |
-| `ISSUE2PR_OVERHEAD` | 50000 | Claude's system prompt and tools |
+| `ISSUE2PR_OVERHEAD` | 15000 | Claude's system prompt and tools. Measured on sonnet with `--tools`: about 6.5k for a read-only agent and 11k with Bash, Edit and Write. `est_vs_real` in the telemetry shows how far off it is |
 | `ISSUE2PR_ROLE_BUDGET` | 150 | Maximum tokens for a job role |
 | `ISSUE2PR_JOB_BUDGET` | 20000 | Maximum tokens for role plus skills |
 | `ISSUE2PR_COMPACT_TRIES` | 2 | Compaction attempts before feedback |
@@ -181,3 +217,7 @@ cd web && SMOKE_URL=http://127.0.0.1:8787 node smoke.cjs
 | `ISSUE2PR_OUT` | `~/.issue2pr` | Where run artifacts go |
 | `ISSUE2PR_AGENT_TIMEOUT` | 1800 | Seconds one agent call may take before it is stopped and the run fails |
 | `ISSUE2PR_STEP_TIMEOUT` | 300 | Seconds one step command or function block may take |
+| `ISSUE2PR_OUTCOME_TESTS` | 1 | Run `cargo test` in the result of a Cargo project after the run (0 turns it off) |
+| `ISSUE2PR_OUTCOME_TIMEOUT` | 900 | Seconds that `cargo test` may take |
+| `ISSUE2PR_OTEL_ENDPOINT` | unset | OTLP endpoint for Claude Code's OpenTelemetry export |
+| `ISSUE2PR_OTEL_PROTOCOL` | `grpc` | OTLP protocol (`grpc`, `http/protobuf` or `http/json`) |
