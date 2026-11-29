@@ -53,6 +53,8 @@ cd web && npm install && npm run build && cd ..
 ./target/release/sw-server --web web/dist
 ```
 
+In the editor, New, Open, Save and Save as work on the `.toml` files in the pipeline folder (the folder of `--pipeline`, by default `pipelines/`). Select a block or a line and press Delete or Backspace to remove it. Ctrl+S saves.
+
 ## Tests
 
 Rust tests (validation, and end-to-end runs against stub `claude` and `gh` scripts, with no model calls):
@@ -60,7 +62,7 @@ Rust tests (validation, and end-to-end runs against stub `claude` and `gh` scrip
 cargo test
 ```
 
-Browser smoke test (start `sw-server` with the stubs on `PATH` first, see `web/smoke.cjs`):
+Browser smoke test (start `sw-server` with the stubs on `PATH` and a scratch copy of the pipeline folder first, see `web/smoke.cjs`):
 ```
 cd web && SMOKE_URL=http://127.0.0.1:8787 node smoke.cjs
 ```

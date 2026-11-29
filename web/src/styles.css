@@ -180,3 +180,21 @@ table.ports td { padding: 3px 4px; border-bottom: 1px solid #e2e2e2; }
 .sample { display: inline-block; width: 26px; height: 0; vertical-align: middle; margin-right: 5px; border-top: 1.5px solid var(--ink); }
 .sample.line-error { border-top: 1.5px dashed var(--err); }
 .sample.line-transaction { border-top: 1.5px dotted var(--ink); }
+
+/* Dialogs */
+.modal-back {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.3); display: flex; align-items: center;
+  justify-content: center; z-index: 20;
+}
+.modal { width: min(380px, calc(100vw - 32px)); background: #fff; border: 1px solid #7a7a7a; padding: 12px 14px; box-shadow: 3px 3px 0 rgba(0, 0, 0, 0.25); }
+.modal p { margin: 6px 0; }
+.modal button { border: 1px solid #a9a9a9; background: #f4f4f4; padding: 3px 12px; cursor: pointer; }
+.modal button:hover:not(:disabled) { border-color: var(--accent); }
+.modal button:disabled { opacity: 0.5; cursor: default; }
+.modal button.default { background: var(--strip); border-color: var(--strip); color: #fff; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 12px; }
+.files { list-style: none; margin: 6px 0 0; padding: 0; max-height: 50vh; overflow: auto; border: 1px solid var(--rule); }
+.files button { width: 100%; text-align: left; border: 0; background: #fff; font-family: var(--mono); padding: 5px 8px; }
+.files button:hover { background: #dfeaf3; }
+.files button.current { font-weight: 700; }
+.warn-text { color: var(--warn); }
