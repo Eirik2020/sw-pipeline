@@ -50,10 +50,10 @@ Supersedes: <ADR id, or "none">
 ```
 
 ## Output
-Start with exactly one line `ADRs: N`, where N is the number of draft ADRs, then these sections:
-1. **Architecture**: the parts the change touches, their patterns with cited examples, and how this change slots in.
-2. **Decisions that bind**: the active ADRs and design rules the change must follow, each with its path.
-3. **Fit**: the patterns the change follows, and every departure with its reason and the ADR draft that covers it.
-4. **Research**: the researcher's cited facts the planner needs, as bullets: ``- `path:line`: claim `snippet` ``.
-5. **Concept**: the goal, scope and open questions, with how you settled each question.
-6. **Draft ADRs**: each draft in full. Omit this section when `ADRs: 0`.
+Start with exactly one line `ADRs: N`, where N is the number of draft ADRs, then these sections in this order. Each heading is exactly the `##` line shown, with no number or other text, because the pipeline finds the drafts by the exact line `## Draft ADRs`.
+1. `## Architecture`: the parts the change touches, their patterns with cited examples, and how this change slots in.
+2. `## Decisions that bind`: the active ADRs and design rules the change must follow, each with its path.
+3. `## Fit`: the patterns the change follows, and every departure with its reason and the ADR draft that covers it.
+4. `## Research`: the researcher's cited facts the planner needs, as bullets: ``- `path:line`: claim `snippet` ``.
+5. `## Concept`: the goal, scope and open questions, with how you settled each question.
+6. `## Draft ADRs`: each draft in full, each starting with its `# ADR-draft-N:` line. Omit this section when `ADRs: 0`.
