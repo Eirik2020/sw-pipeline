@@ -433,6 +433,7 @@ The factory is `SW_FACTORY`, or else a folder named `sw-factory` next to this ch
 | `ISSUE2PR_STEP_TIMEOUT` | 300 | Seconds one step command or function block may take |
 | `ISSUE2PR_OUTCOME_TESTS` | 1 | Run the tests in the result after the run (0 turns it off) |
 | `ISSUE2PR_OUTCOME_TEST` | `cargo test` (Cargo projects only) | The outcome's test command, split at whitespace, such as `cargo test --lib --features stm32f401re --target x86_64-unknown-linux-gnu` for a crate that builds for an embedded target by default. Set, it runs in any repository |
+| `ISSUE2PR_BLOCK_ENV` | none | Variables for every agent, step and function block, one `NAME=value` per line (or a list in `settings.toml`), such as a checker's path that the repository's scripts read. `PATH=dir` puts `dir` in front of the PATH |
 | `ISSUE2PR_REPO_TOOLS` | none | Tools added to every agent that can change files (has Edit or Write): the repository's own check commands, such as `Bash(checks/run.sh:*)`. One per line, or a list in `settings.toml` |
 | `ISSUE2PR_OUTCOME_TIMEOUT` | 900 | Seconds that `cargo test` may take |
 | `ISSUE2PR_GENERATED` | unset | Path patterns of generated files for `analyze` (`*` within a folder, `**` across folders), a TOML array or a space-separated list; best set per repository in `[repos.NAME]` |
