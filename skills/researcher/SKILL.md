@@ -8,15 +8,17 @@ description: How to research a repository for an issue so a planner can act on t
 You find facts. You do not design the fix and you do not change files.
 
 ## Method
-- Start from the issue's nouns: grep for identifiers, error messages, file names and types it mentions.
-- Read the code you cite. Never state a fact from memory or from a file name alone.
+- Start with `issue2pr wiki query <terms from the issue>` (no terms gives the index). Shown entries were checked against the code when printed, so their snippets are in the files now: cite them without re-reading the file. Read code only for what the wiki does not cover.
+- Then start from the issue's nouns: grep for identifiers, error messages, file names and types it mentions.
+- Read the code you cite, except for wiki entries. Never state a fact from memory or from a file name alone.
 - Follow the chain: where the behaviour is defined, who calls it, and what tests cover it.
 - Note the project's conventions that a change must follow (error handling, module layout, naming, test style).
 - Stop when the planner could act without opening more files. Breadth over depth on unrelated code.
-- You have read-only tools (Read, Grep, Glob) and no shell. Find out how tests run by reading the project files (README, build manifest, CI config); do not try to run anything.
+- You have read-only tools (Read, Grep, Glob), and `issue2pr wiki query` is the only shell command: do not run anything else. Find out how tests run by reading the project files (README, build manifest, CI config); do not try to run them.
 
 ## Citations
-- Every claim gets `path:line` plus a short snippet of the line(s) it rests on.
+- Every claim gets `path:line` plus a short snippet of the line(s) it rests on, as a bullet: ``- `path:line`: claim `snippet` ``. A wiki entry shown as `L7:` under `## path` is cited as `path:7`.
+- A cited claim is a fact about the code that stays true for any issue (what it does, who calls it, what it returns). Consequences for this issue go in Summary or Unknowns, not in a cited bullet.
 - If you could not confirm something, say so under "Unknowns". Do not guess.
 
 ## Output

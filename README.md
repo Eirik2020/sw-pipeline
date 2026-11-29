@@ -32,6 +32,8 @@ See [docs/design.md](docs/design.md) for the decisions behind it.
 A pipeline is called like a function or a program. Each `start` block is a named input, and each `pass` block a named output. Reaching the `fail` block is an error: the run exits with code 1 and the message on stderr.
 
 - The shipped pipeline is `issue2pr(issue) -> pr`. `issue2pr signature` prints a pipeline's signature.
+- In the shipped pipeline, the research and plan agents can query the wiki, and the steps `wiki-research` and `wiki-implement` add the cited facts of the research and of the implementer's report to it, passing the text on unchanged (see Wiki).
+- When a package that came through a `wiki add` step does not fit the next agent even after compaction, the feedback goes back through the step to the agent before it. The rewrite replaces what the agent and the step sent; the step is not run again.
 - Step commands and agent job roles can use the inputs as `{name}` placeholders, like `gh issue view {issue}`. A placeholder that is not an input fails validation.
 - Function blocks get the inputs as environment variables: input `issue` is `PIPELINE_INPUT_ISSUE`.
 - A subsystem block is a call of its inner pipeline, with the same contract: its input ports feed the inner start blocks, and placeholders inside use the inner pipeline's own inputs.
@@ -177,6 +179,10 @@ ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki prune
 ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki query [TERM...] [--path PREFIX]... [--limit N]
 ```
 
+The shipped pipeline uses the wiki in four places. The `research` and `plan` agents are wired to the `wiki` service, so they can run `wiki query`: research starts with it, and the planner tries it to settle open questions. The step `wiki-research` adds the cited facts of the research before the plan gets it, and `wiki-implement` adds those in the **Wiki** section of the implementer's report (and any other cited bullet in it) before `verify-pr`.
+
+To compare runs with and without the wiki, run with `ISSUE2PR_WIKI=off`: the two steps only pass their input on, and queries print `The wiki is off.`. A problem with the wiki never fails a run: when `wiki add` cannot add (for example on a malformed `entries.tsv`, or in a folder without a git commit), it prints a warning and still passes its input on. `run.json` and `issue2pr report` show how much each run used the wiki (see Telemetry).
+
 `wiki add` reads a report on stdin and writes it to stdout unchanged, so it can sit in a chain of commands. It keeps each cited fact, a bullet with indented lines below whose backticked pieces are the code the claim rests on:
 
 ```
@@ -249,6 +255,16 @@ The implementer ends with a report: a `Status: done | partial | blocked` line an
 
 After the run, the outcome is measured in the result before the worktree is removed: commits and diff since the base commit, the changed files, and for a Cargo project the `cargo test` pass and fail counts (`ISSUE2PR_OUTCOME_TESTS=0` turns that off). A PR URL in the outputs becomes `pr_url`.
 
+`summary.wiki` in `run.json` says what the run did with the wiki; it is null when the wiki is off.
+
+| Field | What it holds |
+|---|---|
+| `entries_start` | Entries in `entries.tsv` when the run started, stale ones included; null when the file could not be read |
+| `entries_end` | The same when the run ended |
+| `queries` | Lines of `queries.jsonl` whose `run` is this run |
+| `shown` | Entries those queries showed |
+| `blocks` | `queries` and `shown` for each block that queried |
+
 Each run also appends one line to `<runs>/runs.jsonl`. Two commands read it:
 
 ```
@@ -258,7 +274,7 @@ Each run also appends one line to `<runs>/runs.jsonl`. Two commands read it:
 ./target/release/issue2pr harvest
 ```
 
-`report` prints a table of the last runs (`--last N`, `--json`): result, time, turns per agent, peak context, estimate-to-real ratio, permission denials, compactions and feedback rounds, diff, tests and the PR, with averages below. `harvest` asks `gh` for the current state of each run's PR and saves it as `pr.json` in the run folder: open, merged or closed, merge time, reviews, comments, commits and CI checks. Merged and closed PRs are skipped unless `--all` is given. `report` shows what `harvest` found.
+`report` prints a table of the last runs (`--last N`, `--json`): result, time, turns per agent, peak context, estimate-to-real ratio, permission denials, compactions and feedback rounds, wiki queries (`wiki q`; `-` when the wiki was off), diff, tests and the PR, with averages below. `harvest` asks `gh` for the current state of each run's PR and saves it as `pr.json` in the run folder: open, merged or closed, merge time, reviews, comments, commits and CI checks. Merged and closed PRs are skipped unless `--all` is given. `report` shows what `harvest` found.
 
 Claude Code's own OpenTelemetry export can be switched on as well: with `ISSUE2PR_OTEL_ENDPOINT` set to an OTLP collector (for example `http://localhost:4317`), every agent call sends Claude Code's metrics and events there. Each one is tagged with `issue2pr.run`, `issue2pr.block` and `issue2pr.call`, which also happens when `CLAUDE_CODE_ENABLE_TELEMETRY=1` is set by hand.
 

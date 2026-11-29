@@ -58,7 +58,7 @@ pub fn report(root: &Path, last: usize, as_json: bool) -> String {
     if shown.is_empty() {
         return format!("no runs recorded in {}", root.join("runs.jsonl").display());
     }
-    let header = ["started (UTC)", "repo", "inputs", "result", "time", "turns by agent", "peak ctx", "est/real", "denials", "compact", "status", "dev", "diff", "tests", "PR"];
+    let header = ["started (UTC)", "repo", "inputs", "result", "time", "turns by agent", "peak ctx", "est/real", "denials", "compact", "wiki q", "status", "dev", "diff", "tests", "PR"];
     let mut rows: Vec<Vec<String>> = vec![header.iter().map(|s| s.to_string()).collect()];
     for r in &shown {
         let s = &r["summary"];
@@ -108,6 +108,7 @@ pub fn report(root: &Path, last: usize, as_json: bool) -> String {
             ratio,
             s["permission_denials"].to_string(),
             format!("{}/{}", s["compactions"], s["feedback_rounds"]),
+            s["wiki"]["queries"].as_u64().map_or("-".into(), |n| n.to_string()),
             s["last_report"]["status"].as_str().unwrap_or("-").to_string(),
             s["last_report"]["deviations"].as_u64().map_or("-".into(), |d| d.to_string()),
             diff,

@@ -105,6 +105,44 @@ pub fn read(wiki: &Path) -> Result<Vec<Entry>, String> {
         .collect()
 }
 
+/// The number of entries, or None when the file cannot be read.
+pub fn count(wiki: &Path) -> Option<usize> {
+    read(wiki).ok().map(|entries| entries.len())
+}
+
+/// The `wiki` summary of a run: the entries at its start and now, and the queries it made, in
+/// total and by block, from `queries.jsonl`.
+pub fn summary(wiki: &Path, run: &str, entries_at_start: Option<usize>) -> serde_json::Value {
+    let log = std::fs::read_to_string(wiki.join(QUERIES)).unwrap_or_default();
+    let (mut queries, mut shown) = (0u64, 0u64);
+    // Queries and shown entries by block.
+    let mut blocks: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for record in log.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()) {
+        if record["run"].as_str() != Some(run) {
+            continue;
+        }
+        let n = record["shown"].as_u64().unwrap_or(0);
+        queries += 1;
+        shown += n;
+        if let Some(block) = record["block"].as_str() {
+            let total = blocks.entry(block.to_string()).or_default();
+            total.0 += 1;
+            total.1 += n;
+        }
+    }
+    let blocks: serde_json::Map<String, serde_json::Value> = blocks
+        .into_iter()
+        .map(|(block, (queries, shown))| (block, json!({ "queries": queries, "shown": shown })))
+        .collect();
+    json!({
+        "entries_start": entries_at_start,
+        "entries_end": count(wiki),
+        "queries": queries,
+        "shown": shown,
+        "blocks": blocks,
+    })
+}
+
 /// One line of `entries.tsv` after the header.
 fn parse_row(line: &str) -> Result<Entry, String> {
     let fields: Vec<&str> = line.split('\t').collect();
@@ -810,6 +848,33 @@ mod tests {
         let missing = wiki.join("missing");
         assert_eq!(ask(&missing, &wiki, &[], &[], QUERY_LIMIT), "The wiki is empty.");
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn summarizes_the_wiki_use_of_a_run() {
+        let wiki = folder("summary");
+        write(&wiki, &[entry("a.rs", 1, "one"), entry("a.rs", 2, "two")]).unwrap();
+        let log = [
+            r#"{"run":"run-1","block":"research","shown":3}"#,
+            r#"{"run":"run-1","block":"research","shown":4}"#,
+            r#"{"run":"run-1","block":"plan","shown":0}"#,
+            r#"{"run":"run-2","block":"plan","shown":9}"#,
+            r#"{"run":null,"block":null,"shown":5}"#,
+            "not json",
+        ];
+        fs::write(wiki.join(QUERIES), log.join("\n")).unwrap();
+        assert_eq!(
+            summary(&wiki, "run-1", Some(1)),
+            json!({"entries_start": 1, "entries_end": 2, "queries": 3, "shown": 7,
+                "blocks": {"research": {"queries": 2, "shown": 7}, "plan": {"queries": 1, "shown": 0}}})
+        );
+        assert_eq!(
+            summary(&wiki.join("missing"), "run-1", Some(0)),
+            json!({"entries_start": 0, "entries_end": 0, "queries": 0, "shown": 0, "blocks": {}})
+        );
+        fs::write(wiki.join(FILE), "not the header\n").unwrap();
+        assert_eq!(count(&wiki), None);
+        assert!(summary(&wiki, "run-1", None)["entries_end"].is_null());
     }
 
     #[test]
