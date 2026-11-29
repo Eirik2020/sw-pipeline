@@ -92,8 +92,8 @@ pub struct PruneReport {
     pub merged: usize,
 }
 
-/// The wiki folder of a run. `setting` is `ISSUE2PR_WIKI`: a folder, or `off` or empty for no
-/// wiki. Unset, it is `wiki/<repo>` in the factory, when there is one.
+/// The wiki folder for the repository named `repo`. `setting` is `ISSUE2PR_WIKI`: a folder, or
+/// `off` or empty for no wiki. Unset, it is `wiki/<repo>` in the factory, when there is one.
 pub fn folder(setting: Option<&OsStr>, factory: Option<&Path>, repo: &str) -> Option<PathBuf> {
     match setting {
         Some(s) if s.is_empty() || s == "off" => None,

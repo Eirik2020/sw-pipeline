@@ -14,9 +14,9 @@ fn folder(name: &str) -> PathBuf {
     dir
 }
 
-/// Runs `issue2pr adr ...` in `dir` with the wiki `dir/wiki`. There is no factory and no
-/// pipeline file.
-fn adr(dir: &Path, args: &[&str], env: &[(&str, &Path)], stdin: &str) -> Output {
+/// `issue2pr adr ...` in `dir`, without `ISSUE2PR_WIKI`. `SW_FACTORY` points to a missing
+/// folder and there is no pipeline file.
+fn command(dir: &Path, args: &[&str]) -> Command {
     let missing = dir.join("missing");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_issue2pr"));
     cmd.arg("adr").args(args).current_dir(dir);
@@ -27,11 +27,19 @@ fn adr(dir: &Path, args: &[&str], env: &[(&str, &Path)], stdin: &str) -> Output 
     }
     cmd.env("SW_FACTORY", &missing)
         .env("ISSUE2PR_PIPELINE", missing.join("pipeline.toml"))
-        .env("ISSUE2PR_WIKI", dir.join("wiki"))
-        .envs(env.iter().copied())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env_remove("SW_PIPELINE_FROM_SETTINGS");
+    cmd
+}
+
+/// Runs `issue2pr adr ...` in `dir` with the wiki `dir/wiki`.
+fn adr(dir: &Path, args: &[&str], env: &[(&str, &Path)], stdin: &str) -> Output {
+    let mut cmd = command(dir, args);
+    cmd.env("ISSUE2PR_WIKI", dir.join("wiki")).envs(env.iter().copied());
+    run(cmd, stdin)
+}
+
+fn run(mut cmd: Command, stdin: &str) -> Output {
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().unwrap();
     // A command that refuses may exit before it reads its input.
     let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
@@ -73,6 +81,59 @@ fn a_run_cannot_approve() {
         assert!(err.contains("ISSUE2PR_RUN is set"), "{err}");
     }
     assert!(!dir.join("wiki").exists());
+}
+
+/// A git repository `my-repo` with a subfolder `sub`, and a factory with an ADR store for it.
+fn repo_and_factory(name: &str) -> (PathBuf, PathBuf) {
+    let dir = folder(name);
+    let (repo, factory) = (dir.join("my-repo"), dir.join("factory"));
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    std::fs::create_dir_all(factory.join("wiki/my-repo/adr")).unwrap();
+    let status = Command::new("git").arg("-C").arg(&repo).args(["init", "-q"]).status().unwrap();
+    assert!(status.success());
+    (repo, factory)
+}
+
+#[test]
+fn the_factory_store_is_used_without_the_variable() {
+    let (repo, factory) = repo_and_factory("factory");
+    let sub = repo.join("sub");
+    let in_factory = |dir: &Path, args: &[&str]| {
+        let mut cmd = command(dir, args);
+        cmd.env("SW_FACTORY", &factory);
+        cmd
+    };
+    let wiki = factory.join("wiki/my-repo");
+    for dir in [&repo, &sub] {
+        let out = run(in_factory(dir, &["query"]), "");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "No ADRs.\n");
+    }
+    assert!(wiki.join("adr/queries.jsonl").is_file());
+
+    let mut gate = in_factory(&sub, &["gate"]);
+    gate.env("ISSUE2PR_RUN_DIR", repo.with_file_name("run"));
+    let out = run(gate, &format!("ADRs: 1\n\n## Draft ADRs\n\n{DRAFT}"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let prefix = format!("ISSUE2PR_WIKI='{}' ", wiki.display());
+    assert!(err.contains(&prefix), "{err}");
+
+    let out = run(in_factory(&repo, &["pending"]), "");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains(&prefix) && text.contains("1 draft(s) wait for approval."), "{text}");
+}
+
+#[test]
+fn off_turns_the_factory_store_off() {
+    let (repo, factory) = repo_and_factory("factory-off");
+    let mut cmd = command(&repo, &["query"]);
+    cmd.env("SW_FACTORY", &factory).env("ISSUE2PR_WIKI", "off");
+    let out = run(cmd, "");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("the wiki is off"), "{err}");
 }
 
 #[test]

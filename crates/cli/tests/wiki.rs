@@ -14,7 +14,8 @@ fn folder(name: &str) -> PathBuf {
     dir
 }
 
-/// `issue2pr wiki ...` in `dir`. There is no factory and no pipeline file.
+/// `issue2pr wiki ...` in `dir`. `SW_FACTORY` points to a missing folder, which still counts as
+/// a factory, and there is no pipeline file.
 fn wiki_command(dir: &Path, args: &[&str], wiki: Option<&Path>) -> Command {
     let missing = dir.join("missing");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_issue2pr"));
@@ -26,6 +27,7 @@ fn wiki_command(dir: &Path, args: &[&str], wiki: Option<&Path>) -> Command {
         .env_remove("ISSUE2PR_WIKI")
         .env_remove("ISSUE2PR_BLOCK")
         .env_remove("ISSUE2PR_RUN")
+        .env_remove("SW_PIPELINE_FROM_SETTINGS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -56,11 +58,11 @@ fn git(dir: &Path, args: &[&str]) {
 #[test]
 fn add_without_a_wiki_only_passes_the_report_on() {
     let dir = folder("off");
-    let out = add(&dir, None);
+    let out = add(&dir, Some(Path::new("off")));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert_eq!(out.stdout, REPORT);
-    assert!(err.contains("wiki is off (ISSUE2PR_WIKI), nothing added"), "{err}");
+    assert!(err.contains("wiki is off (ISSUE2PR_WIKI is off or empty, or unset with no factory), nothing added"), "{err}");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 }
 
@@ -82,8 +84,8 @@ fn add_keeps_the_facts() {
 #[test]
 fn query_says_when_the_wiki_is_off() {
     let dir = folder("query-off");
-    for wiki in [None, Some(Path::new("off"))] {
-        let out = wiki_command(&dir, &["query", "a"], wiki).output().unwrap();
+    for wiki in ["off", ""] {
+        let out = wiki_command(&dir, &["query", "a"], Some(Path::new(wiki))).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "The wiki is off.\n");
     }
@@ -117,6 +119,87 @@ fn query_shows_what_was_added_and_logs_the_caller() {
     let log = std::fs::read_to_string(wiki.join("queries.jsonl")).unwrap();
     assert!(log.contains(r#""run":"run-7""#), "{log}");
     assert!(log.contains(r#""block":"plan""#), "{log}");
+}
+
+const SHOWN: &str = "## a.rs\nL1: a exists\n  `fn a()`\n";
+
+/// `issue2pr wiki ...` in `dir`, with the factory `factory`.
+fn in_factory(dir: &Path, factory: &Path, args: &[&str], wiki: Option<&Path>) -> Command {
+    let mut cmd = wiki_command(dir, args, wiki);
+    cmd.env("SW_FACTORY", factory);
+    cmd
+}
+
+fn stdout_of(mut cmd: Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A git repository `my-repo` with a subfolder `sub`, and a factory whose wiki for it holds the
+/// facts of REPORT, added without `ISSUE2PR_WIKI`.
+fn populated_factory(name: &str) -> (PathBuf, PathBuf) {
+    let dir = folder(name);
+    let (repo, factory) = (dir.join("my-repo"), dir.join("factory"));
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+    git(&repo, &["add", "a.rs"]);
+    git(&repo, &["commit", "-q", "-m", "a"]);
+    let mut child = in_factory(&repo, &factory, &["add"], None).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(REPORT).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    (repo, factory)
+}
+
+#[test]
+fn the_factory_wiki_is_used_without_the_variable() {
+    let (repo, factory) = populated_factory("factory");
+    assert!(factory.join("wiki/my-repo/entries.tsv").is_file());
+    for dir in [repo.clone(), repo.join("sub")] {
+        assert_eq!(stdout_of(in_factory(&dir, &factory, &["query", "exists"], None)), SHOWN);
+    }
+}
+
+#[test]
+fn the_variable_wins_over_the_factory() {
+    let (repo, factory) = populated_factory("variable");
+    let off = in_factory(&repo, &factory, &["query"], Some(Path::new("off")));
+    assert_eq!(stdout_of(off), "The wiki is off.\n");
+    let empty = repo.with_file_name("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let other = in_factory(&repo, &factory, &["query"], Some(&empty));
+    assert_eq!(stdout_of(other), "The wiki is empty.\n");
+}
+
+#[test]
+fn a_repository_setting_applies() {
+    let (repo, factory) = populated_factory("setting");
+    std::fs::write(factory.join("settings.toml"), "[repos.my-repo]\nISSUE2PR_WIKI = \"off\"\n").unwrap();
+    // `--pipeline` comes before `wiki` here, which the helper cannot do.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_issue2pr"));
+    cmd.args(["--pipeline", "x", "wiki", "query"])
+        .current_dir(repo.join("sub"))
+        .env("SW_FACTORY", &factory)
+        .env_remove("ISSUE2PR_WIKI")
+        .env_remove("ISSUE2PR_BLOCK")
+        .env_remove("ISSUE2PR_RUN")
+        .env_remove("SW_PIPELINE_FROM_SETTINGS");
+    assert_eq!(stdout_of(cmd), "The wiki is off.\n");
+}
+
+#[test]
+fn outside_git_the_current_folder_names_the_wiki() {
+    let dir = folder("plain");
+    let (plain, factory) = (dir.join("plain"), dir.join("factory"));
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::create_dir_all(factory.join("wiki/plain")).unwrap();
+    let mut cmd = in_factory(&plain, &factory, &["query"], None);
+    // `TMPDIR` may itself be inside a git repository.
+    cmd.env("GIT_CEILING_DIRECTORIES", &dir);
+    assert_eq!(stdout_of(cmd), "The wiki is empty.\n");
+    assert!(factory.join("wiki/plain/queries.jsonl").is_file());
 }
 
 #[test]

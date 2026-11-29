@@ -104,6 +104,27 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// The name that stands for the repository in `dir`: its wiki folder and settings table.
+fn folder_name(dir: &Path) -> String {
+    dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into())
+}
+
+/// The name of the git repository (its top-level folder) the current folder is in, or of the
+/// current folder outside git.
+fn current_repo_name() -> String {
+    let dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let top = git(&dir, &["rev-parse", "--show-toplevel"]).map_or(dir, PathBuf::from);
+    folder_name(&fs::canonicalize(&top).unwrap_or(top))
+}
+
+/// The wiki folder of a `wiki` or `adr` command: the one a `run` on this repository would use.
+/// It is not created here.
+fn standalone_wiki() -> Option<PathBuf> {
+    let factory = Factory::locate(&repo_root());
+    let setting = env::var_os("ISSUE2PR_WIKI");
+    wiki::folder(setting.as_deref(), factory.as_ref().map(|f| f.root.as_path()), &current_repo_name())
+}
+
 fn load(path: &Path) -> Pipeline {
     let text = fs::read_to_string(path)
         .unwrap_or_else(|e| die(&format!("cannot read {}: {e}", path.display())));
@@ -130,10 +151,7 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
     if job_budget >= start_limit {
         die("job budget must be smaller than the start limit");
     }
-    let repo_name = repo
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".into());
+    let repo_name = folder_name(&repo);
     let stem = pipeline.file_stem().map_or("pipeline".into(), |s| s.to_string_lossy().into_owned());
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -291,10 +309,10 @@ fn parse_query(args: &[String]) -> Search {
     search
 }
 
-/// `wiki add`, `wiki prune` and `wiki query`, on the repository in the current folder and the
-/// wiki folder in ISSUE2PR_WIKI.
+/// `wiki add`, `wiki prune` and `wiki query`, on the repository in the current folder and its
+/// wiki folder (see `standalone_wiki`).
 fn wiki_cmd(args: &[String]) {
-    let folder = env::var_os("ISSUE2PR_WIKI").filter(|d| !d.is_empty() && d != "off").map(PathBuf::from);
+    let folder = standalone_wiki();
     let repo = || env::current_dir().unwrap_or_else(|e| die(&format!("current folder: {e}")));
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["add"] => {
@@ -304,7 +322,7 @@ fn wiki_cmd(args: &[String]) {
             let mut out = std::io::stdout();
             out.write_all(&report).and_then(|()| out.flush()).unwrap_or_else(|e| die(&format!("stdout: {e}")));
             let Some(folder) = folder else {
-                telemetry::log("wiki is off (ISSUE2PR_WIKI), nothing added");
+                telemetry::log("wiki is off (ISSUE2PR_WIKI is off or empty, or unset with no factory), nothing added");
                 return;
             };
             let var = |key| env::var(key).unwrap_or_default();
@@ -324,7 +342,7 @@ fn wiki_cmd(args: &[String]) {
                 let done = wiki::prune(&folder, &repo()).unwrap_or_else(|e| die(&e));
                 println!("removed {} stale wiki entries, merged {}", done.removed, done.merged);
             }
-            None => println!("wiki is off (ISSUE2PR_WIKI), nothing removed"),
+            None => println!("wiki is off (ISSUE2PR_WIKI is off or empty, or unset with no factory), nothing removed"),
         },
         ["query", ..] => {
             let search = parse_query(&args[1..]);
@@ -408,10 +426,10 @@ fn shell_quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// The `adr` commands, on the store in the wiki folder in ISSUE2PR_WIKI.
+/// The `adr` commands, on the store in the wiki folder (see `standalone_wiki`).
 fn adr_cmd(args: &[String]) {
-    let folder = env::var_os("ISSUE2PR_WIKI").filter(|d| !d.is_empty() && d != "off").map(PathBuf::from);
-    let store = || folder.clone().unwrap_or_else(|| die("the wiki is off (ISSUE2PR_WIKI), so there is no ADR store"));
+    let folder = standalone_wiki();
+    let store = || folder.clone().unwrap_or_else(|| die("the wiki is off (ISSUE2PR_WIKI is off or empty, or unset with no factory), so there is no ADR store"));
     let max = || env_or("ISSUE2PR_ADR_BYTES", adr::DEFAULT_BYTES);
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["gate"] => {
@@ -440,7 +458,7 @@ fn adr_cmd(args: &[String]) {
                 eprintln!("  {prefix}issue2pr adr approve {}\n", shell_quoted(&absolute(path)));
             }
             if folder.is_none() {
-                eprintln!("Set ISSUE2PR_WIKI to the wiki folder before approving.");
+                eprintln!("The wiki is off (ISSUE2PR_WIKI is off or empty, or unset with no factory). Set ISSUE2PR_WIKI to the wiki folder before approving.");
             }
             die(&format!("adr: {} draft(s) wait for approval, so the run stops here", drafts.len()));
         }
@@ -505,19 +523,24 @@ fn adr_cmd(args: &[String]) {
     }
 }
 
-/// The folder name of the repository a `run` works on, which picks its `[repos.NAME]` settings.
-fn run_repo_name(args: &[String]) -> Option<String> {
-    if args.first().map(String::as_str) != Some("run") {
-        return None;
+/// The repository name that picks the `[repos.NAME]` settings: of the `--repo` folder for
+/// `run`, of the current folder's repository for `wiki` and `adr`.
+fn settings_repo_name(args: &[String]) -> Option<String> {
+    if args.first().map(String::as_str) == Some("run") {
+        let dir = fs::canonicalize(parse_run(&args[1..]).repo).ok()?;
+        return Some(dir.file_name()?.to_string_lossy().into_owned());
     }
-    let dir = fs::canonicalize(parse_run(&args[1..]).repo).ok()?;
-    Some(dir.file_name()?.to_string_lossy().into_owned())
+    let mut args = args.to_vec();
+    if let Some(i) = args.iter().position(|a| a == "--pipeline") {
+        args.drain(i..args.len().min(i + 2));
+    }
+    matches!(args.first().map(String::as_str), Some("wiki" | "adr")).then(current_repo_name)
 }
 
 fn main() {
     if let Some(f) = Factory::locate(&repo_root()) {
         let raw: Vec<String> = env::args().skip(1).collect();
-        let repo = run_repo_name(&raw);
+        let repo = settings_repo_name(&raw);
         match f.apply_settings(repo.as_deref()) {
             Ok(set) if !set.is_empty() => eprintln!("issue2pr: settings from {}: {}", f.settings().display(), set.join(", ")),
             Ok(_) => {}
