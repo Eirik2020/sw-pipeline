@@ -26,6 +26,8 @@ pub struct Cfg {
     pub job_budget: usize,
     pub compact_tries: usize,
     pub repo: PathBuf,
+    /// The repo wiki's folder (absolute), or None when the wiki is off.
+    pub wiki: Option<PathBuf>,
     pub out: PathBuf,
     pub skills: PathBuf,
     /// Folder of the pipeline file. Function blocks find their code relative to it.

@@ -134,9 +134,17 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
             Err(e) => die(&format!("out dir {}: {e}", dir.display())),
         })
         .expect("an unused folder name");
+    let factory = Factory::locate(&repo_root());
     // Compiled function blocks, kept between runs.
-    let cache = Factory::locate(&repo_root()).map_or_else(|| out.join("../functions"), |f| f.root.join("cache/functions"));
+    let cache = factory.as_ref().map_or_else(|| out.join("../functions"), |f| f.root.join("cache/functions"));
+    let setting = env::var_os("ISSUE2PR_WIKI");
+    let wiki = wiki::folder(setting.as_deref(), factory.as_ref().map(|f| f.root.as_path()), &repo_name).map(|dir| {
+        fs::create_dir_all(&dir)
+            .and_then(|()| std::path::absolute(&dir))
+            .unwrap_or_else(|e| die(&format!("wiki folder {}: {e}", dir.display())))
+    });
     Cfg {
+        wiki,
         model: env_or("ISSUE2PR_MODEL", "sonnet".to_string()),
         window,
         start_limit,
@@ -309,6 +317,7 @@ fn main() {
                 workspace::prepare(&cfg.repo, &cfg.out.join("worktree")).unwrap_or_else(|e| die(&e))
             };
             telemetry::log(&ws.describe());
+            telemetry::log(&format!("wiki: {}", cfg.wiki.as_ref().map_or("off".into(), |w| w.display().to_string())));
             cfg.repo = ws.path().to_path_buf();
             let base_commit = git(&cfg.repo, &["rev-parse", "HEAD"]);
             let mut shown: Vec<String> = cfg.inputs.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
@@ -431,6 +440,7 @@ impl Record<'_> {
         });
         let mut full = common.clone();
         full["pipeline_file"] = json!(self.pipeline);
+        full["wiki"] = json!(cfg.wiki);
         full["pipeline_blob"] = json!(git(&tool_dir, &["hash-object", &self.pipeline.to_string_lossy()]));
         full["sw_pipeline"] = json!({
             "commit": git(&tool_dir, &["rev-parse", "HEAD"]),

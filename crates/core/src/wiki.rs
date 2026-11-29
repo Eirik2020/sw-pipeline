@@ -7,6 +7,7 @@
 
 use crate::{process, telemetry};
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -69,6 +70,16 @@ pub struct AddReport {
     pub replaced: usize,
     /// Bullets that do not match the code, and were not kept.
     pub rejected: usize,
+}
+
+/// The wiki folder of a run. `setting` is `ISSUE2PR_WIKI`: a folder, or `off` or empty for no
+/// wiki. Unset, it is `wiki/<repo>` in the factory, when there is one.
+pub fn folder(setting: Option<&OsStr>, factory: Option<&Path>, repo: &str) -> Option<PathBuf> {
+    match setting {
+        Some(s) if s.is_empty() || s == "off" => None,
+        Some(s) => Some(PathBuf::from(s)),
+        None => factory.map(|root| root.join("wiki").join(repo)),
+    }
 }
 
 /// The entries of the wiki folder `wiki`. A missing or empty file holds none.
@@ -441,6 +452,18 @@ mod tests {
             run: "run-1".into(),
             added: 5,
         }
+    }
+
+    #[test]
+    fn chooses_the_wiki_folder() {
+        let pick = |setting: Option<&str>, factory: Option<&str>| {
+            super::folder(setting.map(OsStr::new), factory.map(Path::new), "repo")
+        };
+        assert_eq!(pick(Some("/w"), Some("/f")), Some(PathBuf::from("/w")));
+        assert_eq!(pick(Some("off"), Some("/f")), None);
+        assert_eq!(pick(Some(""), Some("/f")), None);
+        assert_eq!(pick(None, Some("/f")), Some(PathBuf::from("/f/wiki/repo")));
+        assert_eq!(pick(None, None), None);
     }
 
     #[test]
