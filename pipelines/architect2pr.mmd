@@ -7,7 +7,7 @@ flowchart LR
   b_fetch_issue["<b>fetch-issue</b><br/>gh issue view {issue} --json number,title,body,url"]
   b_architect["<b>architect</b><br/><i>Map and, where needed, expand this repository's architecture for the issue in your input context, using researcher and concept subagents.</i><br/>skills: architect"]:::agent
   b_wiki_architect["<b>wiki-architect</b><br/>issue2pr wiki add"]
-  b_adr_gate["<b>adr-gate</b><br/>fn functions/adr-gate.rs"]
+  b_adr_gate["<b>adr-gate</b><br/>issue2pr adr gate"]
   b_plan["<b>plan</b><br/><i>Make an implementation plan for the issue in your input context. Follow the architecture and the decisions it lists; it is your research.</i><br/>skills: planner"]:::agent
   b_implement["<b>implement</b><br/><i>Implement the plan for the issue in your input context on branch issue-{issue}, then open a pull request that closes #{issue}.</i><br/>skills: implementer"]:::agent
   b_wiki_implement["<b>wiki-implement</b><br/>issue2pr wiki add"]
@@ -25,7 +25,7 @@ flowchart LR
   b_architect -- architecture --> b_wiki_architect
   b_wiki_architect -- architecture --> b_adr_gate
   b_fetch_issue -- issue --> b_plan
-  b_adr_gate -- out --> b_plan
+  b_adr_gate -- architecture-ok --> b_plan
   b_fetch_issue -- issue --> b_implement
   b_plan -- "plan<br/>compact if over budget" --> b_implement
   b_implement -- log --> b_wiki_implement
