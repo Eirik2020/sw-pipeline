@@ -15,6 +15,7 @@ pub mod signature;
 pub mod subsystem;
 pub mod telemetry;
 pub mod validate;
+pub mod wiki;
 pub mod workspace;
 
 pub use model::{Block, Dir, Kind, Line, Pipeline, Port, PortType};
