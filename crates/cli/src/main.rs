@@ -393,8 +393,9 @@ fn main() {
                 cfg.role_budget,
                 cfg.out.display()
             ));
+            let wiki_start = cfg.wiki.as_deref().and_then(wiki::count);
             let result = run(&cfg, &p);
-            let rec = Record { cfg: &cfg, pipeline: &pipeline_path, origin: &origin_repo, ws: &ws, base: base_commit, started };
+            let rec = Record { cfg: &cfg, pipeline: &pipeline_path, origin: &origin_repo, ws: &ws, base: base_commit, started, wiki_start };
             tidy(&cfg.root);
             match result {
                 Ok(outputs) => {
@@ -451,6 +452,8 @@ struct Record<'a> {
     ws: &'a Workspace,
     base: Option<String>,
     started: u64,
+    /// Entries in the wiki when the run started.
+    wiki_start: Option<usize>,
 }
 
 impl Record<'_> {
@@ -462,7 +465,10 @@ impl Record<'_> {
         let limit = std::time::Duration::from_secs(env_or("ISSUE2PR_OUTCOME_TIMEOUT", 900));
         let outcome = telemetry::outcome(&cfg.repo, self.base.as_deref(), tests, limit, &cfg.out);
         let events = cfg.tel.events();
-        let summary = telemetry::summarize(&events);
+        let mut summary = telemetry::summarize(&events);
+        // The folder's name is the run's name in the query log (ISSUE2PR_RUN).
+        let wiki_run = cfg.root.file_name().unwrap_or_default().to_string_lossy();
+        summary["wiki"] = json!(cfg.wiki.as_deref().map(|w| wiki::summary(w, &wiki_run, self.wiki_start)));
         let ended = now_ms();
         let outputs: serde_json::Map<String, serde_json::Value> = match result {
             Ok(o) => o.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect(),
