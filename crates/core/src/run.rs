@@ -624,16 +624,38 @@ fn block_env(cfg: &Cfg, block: &str) -> Vec<(String, OsString)> {
         ("ISSUE2PR_RUN".into(), run),
         ("ISSUE2PR_BLOCK".into(), block.into()),
     ];
+    // The repository's tools and variables (`ISSUE2PR_BLOCK_ENV`), such as a checker's path.
+    let (path_dirs, extra) = extra_env(&std::env::var("ISSUE2PR_BLOCK_ENV").unwrap_or_default());
     let exe = std::env::current_exe().ok();
-    if let Some(dir) = exe.as_deref().and_then(Path::parent) {
+    let mut first: Vec<PathBuf> = exe.as_deref().and_then(Path::parent).map(Path::to_path_buf).into_iter().collect();
+    first.extend(path_dirs);
+    if !first.is_empty() {
         let old = std::env::var_os("PATH").filter(|p| !p.is_empty());
         // An empty entry would mean the current folder, so an empty PATH is not split.
         let rest = old.iter().flat_map(std::env::split_paths);
-        if let Ok(path) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest)) {
+        if let Ok(path) = std::env::join_paths(first.into_iter().chain(rest)) {
             vars.push(("PATH".into(), path));
         }
     }
+    vars.extend(extra.into_iter().map(|(k, v)| (k, v.into())));
     vars
+}
+
+/// Reads `ISSUE2PR_BLOCK_ENV`: one `NAME=value` per line. `PATH=dir` puts `dir` in front of
+/// the PATH instead of replacing it. Returns the PATH folders and the other variables.
+pub fn extra_env(text: &str) -> (Vec<PathBuf>, Vec<(String, String)>) {
+    let (mut path, mut vars) = (Vec::new(), Vec::new());
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Some((name, value)) = line.split_once('=') else {
+            log(&format!("warning: ISSUE2PR_BLOCK_ENV line `{line}` is not NAME=value, ignored"));
+            continue;
+        };
+        match name.trim() {
+            "PATH" => path.extend(std::env::split_paths(value.trim())),
+            n => vars.push((n.to_string(), value.trim().to_string())),
+        }
+    }
+    (path, vars)
 }
 
 /// `# <port>\n<value>` sections joined by a blank line.
@@ -960,5 +982,12 @@ to = "write.requests"
         assert_eq!(pattern_warning("Bash(python3 -I tools/*)"), None);
         assert_eq!(pattern_warning("Bash(cargo:*)"), None);
         assert_eq!(pattern_warning("Read"), None);
+    }
+
+    #[test]
+    fn block_env_lines_set_variables_and_put_folders_in_front_of_the_path() {
+        let (path, vars) = extra_env("REQTOOL=/opt/reqtool/bin/reqtool\n\nPATH=/opt/reqtool/bin\nnonsense\n");
+        assert_eq!(path, vec![PathBuf::from("/opt/reqtool/bin")]);
+        assert_eq!(vars, vec![("REQTOOL".to_string(), "/opt/reqtool/bin/reqtool".to_string())]);
     }
 }
