@@ -115,7 +115,7 @@ A rerun of the same issue replaces the earlier attempt: the implementer resets b
 
 A hung agent or command is stopped after its timeout (see Settings), with everything it started, and the run fails with an ERROR.
 
-Inputs can be given by position (`issue2pr run 123`) or by name (`--issue 123` or `--issue=123`). `--repo DIR` sets the folder the blocks run in (default: the current folder). One output prints as it is, several print under `## name` headings, and `--json` prints them as one JSON object. Artifacts go to `~/.issue2pr/<repo>-<pipeline>-<time>/` (or under `ISSUE2PR_OUT`). See Telemetry for what a run records.
+Inputs can be given by position (`issue2pr run 123`) or by name (`--issue 123` or `--issue=123`). `--repo DIR` sets the folder the blocks run in (default: the current folder). One output prints as it is, several print under `## name` headings, and `--json` prints them as one JSON object. Artifacts go to `<runs>/<repo>-<pipeline>-<time>/`, where `<runs>` is `ISSUE2PR_OUT`, else the factory's `runs/`, else `~/.issue2pr`. See Telemetry for what a run records.
 
 Validate the pipeline, or print it as a Mermaid flowchart:
 ```
@@ -176,7 +176,7 @@ The implementer ends with a report: a `Status: done | partial | blocked` line an
 
 After the run, the outcome is measured in the result before the worktree is removed: commits and diff since the base commit, the changed files, and for a Cargo project the `cargo test` pass and fail counts (`ISSUE2PR_OUTCOME_TESTS=0` turns that off). A PR URL in the outputs becomes `pr_url`.
 
-Each run also appends one line to `~/.issue2pr/runs.jsonl` (under `ISSUE2PR_OUT`). Two commands read it:
+Each run also appends one line to `<runs>/runs.jsonl`. Two commands read it:
 
 ```
 ./target/release/issue2pr report
