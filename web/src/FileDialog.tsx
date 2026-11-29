@@ -3,6 +3,8 @@ import { api, type Listing } from "./api";
 
 interface Props {
   mode: "open" | "save";
+  /** Heading. Defaults to "Open pipeline" or "Save pipeline as". */
+  title?: string;
   /** Folder to start in. Without it, the server's startup folder. */
   dir?: string;
   /** File name suggested in save mode. */
@@ -23,7 +25,7 @@ function withExtension(name: string): string {
 }
 
 /** Open and Save-as dialog: browses folders on the machine the server runs on. */
-export function FileDialog({ mode, dir, name, current, onPick, onCancel }: Props) {
+export function FileDialog({ mode, title, dir, name, current, onPick, onCancel }: Props) {
   const [listing, setListing] = useState<Listing | null>(null);
   const [path, setPath] = useState(dir ?? "");
   const [file, setFile] = useState(name ?? "");
@@ -64,7 +66,7 @@ export function FileDialog({ mode, dir, name, current, onPick, onCancel }: Props
         if (mode === "save" && listing && target) onPick(join(listing.dir, target));
       }}
     >
-      <h3>{mode === "open" ? "Open pipeline" : "Save pipeline as"}</h3>
+      <h3>{title ?? (mode === "open" ? "Open pipeline" : "Save pipeline as")}</h3>
       <div className="row">
         <button
           type="button"

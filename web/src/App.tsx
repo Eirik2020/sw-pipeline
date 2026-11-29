@@ -23,6 +23,7 @@ const nodeTypes = { block: BlockNode };
 type Dialog =
   | { kind: "open" }
   | { kind: "saveas" }
+  | { kind: "new" }
   | { kind: "discard"; what: string; then: () => void }
   | { kind: "savelib"; name: string; taken: string[] }
   | { kind: "library"; items: { name: string; pipeline: Pipeline }[] };
@@ -394,9 +395,9 @@ export function App() {
   };
 
   /** Asks the backend for a system file dialog. Used when the editor runs as a desktop program. */
-  const pickNative = async (mode: "open" | "save"): Promise<string | null> => {
+  const pickNative = async (mode: "open" | "save", name?: string): Promise<string | null> => {
     try {
-      const r = await api.dialog(mode, file ? dirOf(file) : undefined, file ? base(file) : undefined);
+      const r = await api.dialog(mode, file ? dirOf(file) : undefined, name ?? (file ? base(file) : undefined));
       return r.path;
     } catch (e) {
       setStatus(`The file dialog failed: ${(e as Error).message}`);
@@ -418,14 +419,24 @@ export function App() {
     else then();
   };
 
+  /** Writes an empty pipeline to `path` and opens it, so a new pipeline is saved from the start. */
+  const createAt = async (path: string) => {
+    try {
+      await api.save(path, { block: [], line: [] });
+    } catch (e) {
+      setStatus(`Could not create ${path}: ${(e as Error).message}`);
+      return;
+    }
+    setDialog(null);
+    if (await openFile(path)) setStatus(`Created ${base(path)}`);
+  };
+
   const newFile = () =>
-    guarded("start a new pipeline", () => {
-      show({ block: [], line: [] });
-      setFile(null);
-      setSelected(null);
-      setDirty(false);
+    guarded("start a new pipeline", async () => {
+      if (!native) return setDialog({ kind: "new" });
       setDialog(null);
-      setStatus("New pipeline, not saved yet");
+      const path = await pickNative("save", "pipeline.toml");
+      if (path) await createAt(path);
     });
 
   const open = () =>
@@ -748,16 +759,19 @@ export function App() {
                 </div>
               </>
             )}
-            {(dialog.kind === "open" || dialog.kind === "saveas") && (
+            {(dialog.kind === "open" || dialog.kind === "saveas" || dialog.kind === "new") && (
               <FileDialog
                 mode={dialog.kind === "open" ? "open" : "save"}
+                title={dialog.kind === "new" ? "New pipeline" : undefined}
                 dir={file ? dirOf(file) : undefined}
-                name={file ? base(file) : ""}
+                name={dialog.kind === "new" ? "" : file ? base(file) : ""}
                 current={file}
                 onPick={(path) => {
                   if (dialog.kind === "open") {
                     setDialog(null);
                     openFile(path);
+                  } else if (dialog.kind === "new") {
+                    createAt(path);
                   } else {
                     saveTo(path);
                   }

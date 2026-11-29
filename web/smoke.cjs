@@ -65,6 +65,9 @@ function check(ok, what) {
 
   await page.click("#file-new");
   await page.click("#discard-confirm");
+  await page.fill("#save-name", "scratch");
+  await page.click("#save-confirm");
+  await page.waitForSelector("text=scratch.toml: Created scratch.toml");
   await settle();
   await page.click("#lib-open");
   await page.click(".lib-item .file:has-text('plan-implement')");
@@ -197,9 +200,18 @@ function check(ok, what) {
   await page.waitForSelector("#discard-confirm");
   check(true, "New asks before discarding unsaved changes");
   await page.click("#discard-confirm");
+  await page.waitForSelector("text=New pipeline");
+  check(true, "New asks where to save the new pipeline");
+  await page.fill("#save-name", "fresh");
+  await page.click("#save-confirm");
+  await page.waitForSelector("text=fresh.toml: Created fresh.toml");
   await settle();
-  check((await nodes()) === 0, "New gives an empty, untitled pipeline");
-  check(await page.locator("#run-button").isDisabled(), "an unsaved pipeline cannot be run");
+  check((await nodes()) === 0, "New gives an empty pipeline");
+  check(
+    require("fs").existsSync(`${process.env.SMOKE_DIR}/fresh.toml`),
+    "the new pipeline is saved to disk straight away",
+  );
+  check(await page.locator("#run-button").isDisabled(), "an empty pipeline cannot be run");
 
   await page.click("#file-open");
   await page.fill("#fs-path", process.env.SMOKE_DIR || ".");

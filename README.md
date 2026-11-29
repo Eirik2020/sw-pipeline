@@ -85,7 +85,7 @@ Start it on another pipeline file:
 ./run.sh ~/pipelines/my-flow.toml
 ```
 
-New, Open, Save and Save as work like in any desktop program: Open and Save as use the system file dialogs, and a pipeline can live in any folder as a `.toml` file. The window title shows the open file. Select a block or a line and press Delete or Backspace to remove it. Ctrl+S saves.
+New asks where to save the new pipeline and creates the file straight away, so a pipeline always has a file. New, Open, Save and Save as work like in any desktop program: Open and Save as use the system file dialogs, and a pipeline can live in any folder as a `.toml` file. The window title shows the open file. Select a block or a line and press Delete or Backspace to remove it. Ctrl+S saves.
 
 To reuse blocks, select one or more (Ctrl+click adds to the selection) and press "To library". They are saved under a name as a self-contained package, `library/NAME/`: `block.toml` holds the blocks and the lines between them, and `functions/` holds a copy of the code of every function block. The entry does not depend on the pipeline it came from, so that pipeline and its code files can change or be deleted.
 
