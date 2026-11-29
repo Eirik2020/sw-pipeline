@@ -36,6 +36,7 @@ const USAGE: &str = "usage:
                                                approve a draft ADR, asked on the terminal
   issue2pr adr status <ADR-NNN> <status> [--by ADR-MMM]
                                                change an ADR's status, asked on the terminal
+  issue2pr adr pending                         print every draft that waits for approval, in full
   issue2pr adr check                           list unapproved and oversized ADR files
   issue2pr adr query [TERM...] [--path P]... [--archive]
                                                show the approved ADRs that match, or an index
@@ -428,6 +429,12 @@ fn adr_cmd(args: &[String]) {
             let prefix = folder
                 .as_deref()
                 .map_or_else(String::new, |w| format!("ISSUE2PR_WIKI={} ", shell_quoted(&absolute(w))));
+            if let Some(w) = folder.as_deref() {
+                let run = env::var("ISSUE2PR_RUN").unwrap_or_default();
+                if let Err(e) = adr::add_pending(w, &drafts, &run) {
+                    telemetry::log(&format!("WARNING: adr: the drafts are not on the pending list: {e}"));
+                }
+            }
             for (path, draft) in &drafts {
                 eprintln!("{draft}\nTo approve it, run in your terminal:");
                 eprintln!("  {prefix}issue2pr adr approve {}\n", shell_quoted(&absolute(path)));
@@ -463,6 +470,16 @@ fn adr_cmd(args: &[String]) {
                 Ok(None) => die("not approved"),
                 Err(e) => die(&format!("adr: {e}")),
             }
+        }
+        ["pending"] => {
+            let drafts = adr::pending(&store()).unwrap_or_else(|e| die(&format!("adr: {e}")));
+            let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string();
+            let wiki = shell_quoted(&absolute(&store()));
+            for (path, draft) in &drafts {
+                println!("{}\nTo approve it, run in your terminal:", draft.trim_end());
+                println!("  ISSUE2PR_WIKI={wiki} issue2pr adr approve {}\n", shell_quoted(&absolute(path)));
+            }
+            println!("{} draft(s) wait for approval.", drafts.len());
         }
         ["check"] => {
             let problems = adr::check(&store(), max()).unwrap_or_else(|e| die(&format!("adr: {e}")));
