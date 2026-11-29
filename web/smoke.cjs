@@ -43,7 +43,7 @@ function check(ok, what) {
   await page.click(".react-flow__pane", { position: { x: 30, y: 30 } });
   await page.fill("#run-issue", "7");
   await page.fill("#run-repo", process.env.SMOKE_REPO || ".");
-  await page.click("text=Run pipeline");
+  await page.click("#run-button");
   await page.waitForSelector("text=— run passed —", { timeout: 20000 });
   check((await page.locator(".log").innerText()).includes("https://github.com/x/y/pull/1"), "a run streams its log and passes");
 
