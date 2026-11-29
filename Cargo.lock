@@ -1189,6 +1189,7 @@ name = "issue2pr"
 version = "0.1.0"
 dependencies = [
  "pipeline",
+ "serde_json",
 ]
 
 [[package]]

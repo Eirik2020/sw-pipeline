@@ -30,7 +30,7 @@ fn json_round_trip_keeps_the_pipeline() {
 #[test]
 fn needs_start_pass_and_fail() {
     let mut p = shipped();
-    p.blocks.retain(|b| !matches!(b.id.as_str(), "start" | "pass" | "fail"));
+    p.blocks.retain(|b| !matches!(b.id.as_str(), "issue" | "pr" | "fail"));
     let errs = validate(&p);
     assert!(has(&errs, "needs a start block"));
     assert!(has(&errs, "needs a pass block"));

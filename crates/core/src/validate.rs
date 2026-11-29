@@ -127,6 +127,8 @@ pub fn validate(p: &Pipeline) -> Vec<String> {
                 (Dir::Out, PortType::Transaction) if outs != 1 => {
                     errs.push(format!("{at}: a transaction goes to exactly one responder, found {outs}"))
                 }
+                // An input that is only used in `{name}` placeholders needs no line.
+                (Dir::Out, PortType::Context) if b.kind == Kind::Start => {}
                 (Dir::Out, _) if outs == 0 => errs.push(format!("{at}: output is not wired")),
                 (Dir::In, PortType::Context) if ins != 1 => {
                     errs.push(format!("{at}: context input needs exactly one line, found {ins}"))
@@ -152,6 +154,7 @@ pub fn validate(p: &Pipeline) -> Vec<String> {
             }
         }
     }
+    errs.extend(crate::signature::check(p));
     errs
 }
 

@@ -1,16 +1,22 @@
 use pipeline::run::{run, Cfg};
-use pipeline::{chart, subsystem, validate, Pipeline};
+use pipeline::{chart, signature, subsystem, validate, Pipeline};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
 const USAGE: &str = "usage:
-  issue2pr run <issue-number> [repo-dir]   run the pipeline (headless)
-  issue2pr graph                           print the pipeline as a Mermaid flowchart
-  issue2pr validate                        check the pipeline file
+  issue2pr run [VALUE...] [--INPUT VALUE...]   run the pipeline (headless) with its inputs
+  issue2pr signature                           print the pipeline's inputs and outputs
+  issue2pr graph                               print the pipeline as a Mermaid flowchart
+  issue2pr validate                            check the pipeline file
+A pipeline is called like a function: each start block is an input, given by position or as
+--NAME VALUE (or --NAME=VALUE), and each pass block is an output.
 options:
-  --pipeline <file>                        pipeline file (default: ISSUE2PR_PIPELINE or pipelines/issue2pr.toml)";
+  --pipeline <file>   pipeline file (default: ISSUE2PR_PIPELINE or pipelines/issue2pr.toml)
+  --repo <dir>        folder the blocks run in (default: the current folder)
+  --json              print the outputs as a JSON object";
 
 fn die(msg: &str) -> ! {
     eprintln!("issue2pr: {msg}");
@@ -41,7 +47,7 @@ fn base_of(pipeline: &Path) -> PathBuf {
     fs::canonicalize(dir.unwrap_or(Path::new("."))).unwrap_or_else(|e| die(&format!("pipeline folder: {e}")))
 }
 
-fn cfg(issue: u64, repo: &str, pipeline: &Path) -> Cfg {
+fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
     let repo = fs::canonicalize(repo).unwrap_or_else(|e| die(&format!("repo dir: {e}")));
     let window: usize = env_or("ISSUE2PR_WINDOW", 1_000_000);
     let ratio: f64 = env_or("ISSUE2PR_RATIO", 0.4);
@@ -58,10 +64,14 @@ fn cfg(issue: u64, repo: &str, pipeline: &Path) -> Cfg {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "repo".into());
     let home = env::var("HOME").unwrap_or_else(|_| ".".into());
+    let stem = pipeline.file_stem().map_or("pipeline".into(), |s| s.to_string_lossy().into_owned());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
     let out = env::var("ISSUE2PR_OUT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| Path::new(&home).join(".issue2pr"))
-        .join(format!("{repo_name}-{issue}"));
+        .join(format!("{repo_name}-{stem}-{stamp}"));
     fs::create_dir_all(&out).unwrap_or_else(|e| die(&format!("out dir: {e}")));
     let cache = out.join("../functions");
     Cfg {
@@ -78,8 +88,62 @@ fn cfg(issue: u64, repo: &str, pipeline: &Path) -> Cfg {
             .unwrap_or_else(|_| repo_root().join("skills")),
         base: base_of(pipeline),
         cache,
-        issue,
-        branch: format!("issue-{issue}"),
+        inputs,
+    }
+}
+
+fn stem_of(pipeline: &Path) -> String {
+    pipeline.file_stem().map_or("pipeline".into(), |s| s.to_string_lossy().into_owned())
+}
+
+struct Call {
+    positional: Vec<String>,
+    named: Vec<(String, String)>,
+    repo: String,
+    json: bool,
+}
+
+/// Reads `run`'s arguments: values by position, `--name value` or `--name=value`, and the options.
+fn parse_run(args: &[String]) -> Call {
+    let mut call = Call { positional: vec![], named: vec![], repo: ".".into(), json: false };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let Some(flag) = a.strip_prefix("--") else {
+            call.positional.push(a.clone());
+            continue;
+        };
+        let (name, inline) = match flag.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (flag, None),
+        };
+        if name == "json" && inline.is_none() {
+            call.json = true;
+            continue;
+        }
+        let value = inline
+            .or_else(|| it.next().cloned())
+            .unwrap_or_else(|| die(&format!("--{name} needs a value\n{USAGE}")));
+        match name {
+            "repo" => call.repo = value,
+            _ => call.named.push((name.to_string(), value)),
+        }
+    }
+    call
+}
+
+/// One output prints as it is, so the pipeline works like a command in a shell. Several print
+/// under `## name` headings, or as one JSON object with --json.
+fn print_outputs(outputs: &[(String, String)], json: bool) {
+    if json {
+        let map: serde_json::Map<String, serde_json::Value> =
+            outputs.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
+        println!("{}", serde_json::Value::Object(map));
+    } else if let [(_, only)] = outputs {
+        println!("{only}");
+    } else {
+        for (name, value) in outputs {
+            println!("## {name}\n{value}\n");
+        }
     }
 }
 
@@ -109,24 +173,29 @@ fn main() {
                 die(&format!("{} has {} problem(s)", pipeline_path.display(), errs.len()));
             }
         }
-        Some("run") if (2..=3).contains(&args.len()) => {
-            let issue: u64 = args[1]
-                .parse()
-                .unwrap_or_else(|_| die("issue number must be a positive integer"));
-            let cfg = cfg(issue, args.get(2).map(String::as_str).unwrap_or("."), &pipeline_path);
+        Some("signature") => println!("{}", signature::describe(&stem_of(&pipeline_path), &p)),
+        Some("run") => {
+            let call = parse_run(&args[1..]);
+            let inputs = signature::bind(&p, &call.positional, &call.named).unwrap_or_else(|e| {
+                die(&format!("{e}\n  {}", signature::describe(&stem_of(&pipeline_path), &p)))
+            });
+            let cfg = cfg(inputs, &call.repo, &pipeline_path);
+            let mut shown: Vec<String> = cfg.inputs.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
+            shown.sort();
             eprintln!(
-                "issue2pr: issue #{issue}, model {}, pipeline {}, start budget {} tokens (job section max {}, role max {}), artifacts in {}",
-                cfg.model,
+                "issue2pr: {} with {}, model {}, start budget {} tokens (job section max {}, role max {}), artifacts in {}",
                 pipeline_path.display(),
+                if shown.is_empty() { "no inputs".into() } else { shown.join(", ") },
+                cfg.model,
                 cfg.budget,
                 cfg.job_budget,
                 cfg.role_budget,
                 cfg.out.display()
             );
             match run(&cfg, &p) {
-                Ok(out) => {
+                Ok(outputs) => {
                     eprintln!("issue2pr: PASS");
-                    println!("{out}");
+                    print_outputs(&outputs, call.json);
                 }
                 Err(msg) => die(&format!("FAIL at {msg}")),
             }

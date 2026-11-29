@@ -118,7 +118,7 @@ fn cli(dir: &Path, args: &[&str]) -> Res {
 fn inputs_and_named_outputs_flow_through_function_blocks() {
     let dir = setup("flow", JOIN);
     let repo = dir.join("repo");
-    let r = cli(&dir, &["run", "7", repo.to_str().unwrap()]);
+    let r = cli(&dir, &["run", "--repo", repo.to_str().unwrap(), "issue #7"]);
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(r.stdout.trim(), "#7 then ISSUE");
 }
@@ -127,7 +127,7 @@ fn inputs_and_named_outputs_flow_through_function_blocks() {
 fn an_err_from_the_function_goes_to_the_fail_block() {
     let dir = setup("err", JOIN);
     let repo = dir.join("repo");
-    let r = cli(&dir, &["run", "13", repo.to_str().unwrap()]);
+    let r = cli(&dir, &["run", "--repo", repo.to_str().unwrap(), "issue #13"]);
     assert_eq!(r.code, 1);
     assert!(r.stderr.contains("FAIL at join -> fail: unlucky issue #13"), "{}", r.stderr);
 }
@@ -137,7 +137,7 @@ fn code_that_does_not_compile_fails_the_block_with_the_compiler_message() {
     let broken = JOIN.replace("first.to_uppercase()", "first.no_such_method()");
     let dir = setup("broken", &broken);
     let repo = dir.join("repo");
-    let r = cli(&dir, &["run", "7", repo.to_str().unwrap()]);
+    let r = cli(&dir, &["run", "--repo", repo.to_str().unwrap(), "issue #7"]);
     assert_eq!(r.code, 1);
     assert!(r.stderr.contains("FAIL at join -> fail:"), "{}", r.stderr);
     assert!(r.stderr.contains("does not compile") && r.stderr.contains("no_such_method"), "{}", r.stderr);

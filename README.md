@@ -25,7 +25,17 @@ See [docs/design.md](docs/design.md) for the decisions behind it.
 - **Ports:** name + direction (`in`/`out`) + type: `context` (data), `error` (failure) or `transaction` (request/response).
 - **Lines** run from an `out` port to an `in` port of the same type.
 - **An agent's tools** are exactly the tools of the services its transaction ports are wired to.
-- **A valid pipeline** has one start, a pass and a fail. Every port is wired, the types match, a transaction has one responder, and pass is reachable from start.
+- **A valid pipeline** has at least one start, a pass and a fail. Every port is wired (a start block may be left unwired when only placeholders use it), the types match, a transaction has one responder, every pass is reachable from a start, and every `{name}` placeholder names an input.
+
+## A pipeline is a function
+
+A pipeline is called like a function or a program. Each `start` block is a named input, and each `pass` block a named output. Reaching the `fail` block is an error: the run exits with code 1 and the message on stderr.
+
+- The shipped pipeline is `issue2pr(issue) -> pr`. `issue2pr signature` prints a pipeline's signature.
+- Step commands and agent job roles can use the inputs as `{name}` placeholders, like `gh issue view {issue}`. A placeholder that is not an input fails validation.
+- Function blocks get the inputs as environment variables: input `issue` is `PIPELINE_INPUT_ISSUE`.
+- A subsystem block is a call of its inner pipeline, with the same contract: its input ports feed the inner start blocks, and placeholders inside use the inner pipeline's own inputs.
+- The editor's run form asks for one value per start block.
 
 ## Function blocks
 
@@ -48,7 +58,7 @@ pub fn run(issue: &str, research: &str) -> Result<Out, String> {
 - `Err(message)` goes down the block's `fail` line.
 - In the editor, "Edit in VS Code" opens the file (it runs `code`, or the command in `SW_PIPELINE_EDITOR`), and "Update ports from code" sets the block's ports from the signature. A pipeline whose ports do not match the code is not valid.
 - The file is compiled with `rustc` on first use and again when it changes, so `rustc` must be on the `PATH` where the pipeline runs. Only the standard library is available.
-- The function runs in the target repository's folder, with `ISSUE2PR_ISSUE` and `ISSUE2PR_BRANCH` in its environment.
+- The function runs in the target repository's folder, with the pipeline's inputs in its environment (input `issue` is `PIPELINE_INPUT_ISSUE`).
 
 ### Python
 
@@ -96,8 +106,10 @@ cargo build --release
 
 Headless run against a repository with GitHub issues:
 ```
-cd /path/to/target-repo && /path/to/sw-pipeline/target/release/issue2pr run 123
+cd /path/to/target-repo && /path/to/sw-pipeline/target/release/issue2pr run --issue 123
 ```
+
+Inputs can be given by position (`issue2pr run 123`) or by name (`--issue 123` or `--issue=123`). `--repo DIR` sets the folder the blocks run in (default: the current folder). One output prints as it is, several print under `## name` headings, and `--json` prints them as one JSON object. Artifacts go to `~/.issue2pr/<repo>-<pipeline>-<time>/` (or under `ISSUE2PR_OUT`).
 
 Validate the pipeline, or print it as a Mermaid flowchart:
 ```

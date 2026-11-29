@@ -22,7 +22,7 @@ fn run(name: &str, env: &[(&str, &str)]) -> Res {
     let log = dir.join("calls.log");
     let path = format!("{}:{}", stubs().display(), std::env::var("PATH").unwrap());
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_issue2pr"));
-    cmd.args(["run", "7"])
+    cmd.args(["run", "--issue", "7", "--repo"])
         .arg(&repo)
         .env("PATH", path)
         .env("ISSUE2PR_OUT", dir.join("out"))

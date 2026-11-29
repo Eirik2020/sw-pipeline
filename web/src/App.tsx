@@ -96,7 +96,8 @@ export function App() {
   const [status, setStatus] = useState("Loading…");
   const [selected, setSelected] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
-  const [issue, setIssue] = useState("1");
+  // Values for the pipeline's inputs (its start blocks), by start block id.
+  const [inputs, setInputs] = useState<Record<string, string>>({ issue: "1" });
   const [repo, setRepo] = useState(".");
   const [log, setLog] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
@@ -512,11 +513,14 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // The pipeline is called like a function: each start block is a named input.
+  const starts = nodes.filter((n) => n.data.block.kind === "start").map((n) => n.id);
+
   const run = async () => {
     setLog([]);
     try {
       if (!file || (dirty && !(await saveTo(file)))) return;
-      const { id } = await api.run(file, Number(issue), repo);
+      const { id } = await api.run(file, Object.fromEntries(starts.map((s) => [s, inputs[s] ?? ""])), repo);
       setRunning(true);
       const es = api.events(id);
       es.addEventListener("log", (e) => setLog((l) => [...l, (e as MessageEvent).data]));
@@ -613,10 +617,18 @@ export function App() {
           <section className="strip-section">
             <div className="strip-tools">
               <div className="fields">
-                <div className="row">
-                  <label htmlFor="run-issue">Issue</label>
-                  <input id="run-issue" value={issue} onChange={(e) => setIssue(e.target.value)} />
-                </div>
+                {starts.map((s) => (
+                  <div className="row" key={s}>
+                    <label htmlFor={`run-in-${s}`} title={`Input ${s} (a start block)`}>
+                      {s}
+                    </label>
+                    <input
+                      id={`run-in-${s}`}
+                      value={inputs[s] ?? ""}
+                      onChange={(e) => setInputs((v) => ({ ...v, [s]: e.target.value }))}
+                    />
+                  </div>
+                ))}
                 <div className="row">
                   <label htmlFor="run-repo">Repo</label>
                   <input id="run-repo" value={repo} onChange={(e) => setRepo(e.target.value)} />
@@ -625,7 +637,8 @@ export function App() {
               <button
                 id="run-button"
                 className="tool run"
-                disabled={running || !file || errors.length > 0 || !/^\d+$/.test(issue)}
+                disabled={running || !file || errors.length > 0 || starts.some((s) => !inputs[s])}
+                title={starts.length ? `Run ${starts.length > 1 ? "with the inputs" : "with the input"} above` : undefined}
                 onClick={run}
               >
                 <span className="tool-icon">▶</span>

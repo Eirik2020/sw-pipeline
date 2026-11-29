@@ -7,6 +7,7 @@ pub mod model;
 pub mod package;
 pub mod python;
 pub mod run;
+pub mod signature;
 pub mod subsystem;
 pub mod validate;
 

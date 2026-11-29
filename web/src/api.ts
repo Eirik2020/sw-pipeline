@@ -91,11 +91,12 @@ export const api = {
       body: JSON.stringify({ action: "create", file, source }),
     }).then((r) => json<FunctionInfo>(r)),
   skills: () => fetch("/api/skills").then((r) => json<string[]>(r)),
-  run: (file: string, issue: number, repo: string) =>
+  /** Starts a run with a value for each input (start block) of the pipeline. */
+  run: (file: string, inputs: Record<string, string>, repo: string) =>
     fetch("/api/runs", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ issue, repo, file }),
+      body: JSON.stringify({ inputs, repo, file }),
     }).then((r) => json<{ id: number }>(r)),
   events: (id: number) => new EventSource(`/api/runs/${id}/events`),
 };
