@@ -45,3 +45,10 @@ Issue in, pull request out. The user reviews only the PR. This is a proof of con
 
 - A job coordinator that splits jobs too large for one line, using handoff failures as the signal. Deferred until the single line works.
 - Scatter-gather (one transaction fanned out to several responders, with a merge rule).
+
+## PoC implementation
+
+- `pipelines/issue2pr.toml` holds blocks (`start`, `step`, `agent`, `service`, `pass`, `fail`) with explicit ports, plus lines `block.port -> block.port`.
+- Agent tools are derived from the services the agent's transaction ports are wired to (repo-read, repo-write, github-pr).
+- A block failure travels its error line to the fail block, and the run ends with `FAIL at <block> -> <fail block>: <message>`.
+- The editor is React Flow in the browser (Claude's choice, since the user left the frontend open). It only uses the server's JSON API, which is the decoupling the user asked for.

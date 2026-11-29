@@ -1,0 +1,18 @@
+#!/bin/bash
+prompt="$2"; resume=""; tools=""; intools=0; prev=""
+for a in "$@"; do
+  [ "$prev" = "--resume" ] && resume="$a"
+  if [ "$intools" = 1 ]; then tools="$tools $a"; fi
+  [ "$a" = "--allowedTools" ] && intools=1
+  prev="$a"
+done
+input=$(cat)
+[ -n "$STUB_LOG" ] && echo "${prompt%%$'\n'*}|${tools# }" >> "$STUB_LOG"
+long=$(printf 'x%.0s' $(seq 1 20000))
+if [[ "$prompt" == Compress* ]]; then
+  if [ "$STUB_COMPACT" = ok ]; then r="compressed"; else r=$(printf "%s" "$input" | tr "\n" " " | sed 's/"/\\"/g'); fi
+elif [ -n "$resume" ]; then
+  if [ "$STUB_MODE" = fail ]; then r="$long"; else r="short rewritten handoff"; fi
+elif [ "$STUB_SIZE" = small ]; then r="small output"
+else r="$long"; fi
+printf '{"type":"result","is_error":false,"num_turns":1,"session_id":"sess-%s","result":"%s"}' "$RANDOM" "$r"

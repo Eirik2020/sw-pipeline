@@ -1,0 +1,4 @@
+#!/bin/bash
+if [ "$1" = issue ]; then echo '{"number":7,"title":"t","body":"b","url":"u"}'
+elif [ "$STUB_NO_PR" = 1 ]; then echo "no pull requests found" >&2; exit 1
+else echo "https://github.com/x/y/pull/1"; fi
