@@ -130,9 +130,9 @@ pub fn count(wiki: &Path) -> Option<usize> {
     read(wiki).ok().map(|entries| entries.len())
 }
 
-/// The `wiki` summary of a run: the entries at its start and now, and the queries it made, in
-/// total and by block, from `queries.jsonl`.
-pub fn summary(wiki: &Path, run: &str, entries_at_start: Option<usize>) -> serde_json::Value {
+/// The `wiki` summary of a run: the entries at its start and now, the entries pruned at its
+/// start, and the queries it made, in total and by block, from `queries.jsonl`.
+pub fn summary(wiki: &Path, run: &str, entries_at_start: Option<usize>, pruned: Option<usize>) -> serde_json::Value {
     let log = std::fs::read_to_string(wiki.join(QUERIES)).unwrap_or_default();
     let (mut queries, mut shown) = (0u64, 0u64);
     // Queries and shown entries by block.
@@ -157,6 +157,7 @@ pub fn summary(wiki: &Path, run: &str, entries_at_start: Option<usize>) -> serde
     json!({
         "entries_start": entries_at_start,
         "entries_end": count(wiki),
+        "pruned": pruned,
         "queries": queries,
         "shown": shown,
         "blocks": blocks,
@@ -1216,17 +1217,17 @@ mod tests {
         ];
         fs::write(wiki.join(QUERIES), log.join("\n")).unwrap();
         assert_eq!(
-            summary(&wiki, "run-1", Some(1)),
-            json!({"entries_start": 1, "entries_end": 2, "queries": 3, "shown": 7,
+            summary(&wiki, "run-1", Some(1), Some(2)),
+            json!({"entries_start": 1, "entries_end": 2, "pruned": 2, "queries": 3, "shown": 7,
                 "blocks": {"research": {"queries": 2, "shown": 7}, "plan": {"queries": 1, "shown": 0}}})
         );
         assert_eq!(
-            summary(&wiki.join("missing"), "run-1", Some(0)),
-            json!({"entries_start": 0, "entries_end": 0, "queries": 0, "shown": 0, "blocks": {}})
+            summary(&wiki.join("missing"), "run-1", Some(0), None),
+            json!({"entries_start": 0, "entries_end": 0, "pruned": null, "queries": 0, "shown": 0, "blocks": {}})
         );
         fs::write(wiki.join(FILE), "not the header\n").unwrap();
         assert_eq!(count(&wiki), None);
-        assert!(summary(&wiki, "run-1", None)["entries_end"].is_null());
+        assert!(summary(&wiki, "run-1", None, None)["entries_end"].is_null());
     }
 
     #[test]

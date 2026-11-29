@@ -401,6 +401,18 @@ fn main() {
             telemetry::log(&ws.describe());
             telemetry::log(&format!("wiki: {}", cfg.wiki.as_ref().map_or("off".into(), |w| w.display().to_string())));
             cfg.repo = ws.path().to_path_buf();
+            let wiki_start = cfg.wiki.as_deref().and_then(wiki::count);
+            // The wiki is a cache: a problem with it is a warning, and the run goes on.
+            let wiki_pruned = cfg.wiki.as_deref().and_then(|dir| match wiki::prune(dir, &cfg.repo) {
+                Ok(done) => {
+                    telemetry::log(&format!("wiki: pruned {} stale entries, merged {}", done.removed, done.merged));
+                    Some(done.removed)
+                }
+                Err(e) => {
+                    telemetry::log(&format!("WARNING: wiki: nothing pruned: {e}"));
+                    None
+                }
+            });
             let base_commit = git(&cfg.repo, &["rev-parse", "HEAD"]);
             let mut shown: Vec<String> = cfg.inputs.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
             shown.sort();
@@ -414,9 +426,8 @@ fn main() {
                 cfg.role_budget,
                 cfg.out.display()
             ));
-            let wiki_start = cfg.wiki.as_deref().and_then(wiki::count);
             let result = run(&cfg, &p);
-            let rec = Record { cfg: &cfg, pipeline: &pipeline_path, origin: &origin_repo, ws: &ws, base: base_commit, started, wiki_start };
+            let rec = Record { cfg: &cfg, pipeline: &pipeline_path, origin: &origin_repo, ws: &ws, base: base_commit, started, wiki_start, wiki_pruned };
             tidy(&cfg.root);
             match result {
                 Ok(outputs) => {
@@ -489,6 +500,8 @@ struct Record<'a> {
     started: u64,
     /// Entries in the wiki when the run started.
     wiki_start: Option<usize>,
+    /// Stale entries pruned at the start; None when the wiki is off or the prune failed.
+    wiki_pruned: Option<usize>,
 }
 
 impl Record<'_> {
@@ -507,7 +520,7 @@ impl Record<'_> {
         let mut summary = telemetry::summarize(&events);
         // The folder's name is the run's name in the query log (ISSUE2PR_RUN).
         let wiki_run = cfg.root.file_name().unwrap_or_default().to_string_lossy();
-        summary["wiki"] = json!(cfg.wiki.as_deref().map(|w| wiki::summary(w, &wiki_run, self.wiki_start)));
+        summary["wiki"] = json!(cfg.wiki.as_deref().map(|w| wiki::summary(w, &wiki_run, self.wiki_start, self.wiki_pruned)));
         let ended = now_ms();
         let outputs: serde_json::Map<String, serde_json::Value> = match result {
             Ok(o) => o.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect(),

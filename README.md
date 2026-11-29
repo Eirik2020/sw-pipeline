@@ -181,7 +181,9 @@ ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki query [TERM...] [--
 
 The shipped pipeline uses the wiki in four places. The `research` and `plan` agents are wired to the `wiki` service, so they can run `wiki query`: research starts with it, and the planner tries it to settle open questions. The step `wiki-research` adds the cited facts of the research before the plan gets it, and `wiki-implement` adds those in the **Wiki** section of the implementer's report (and any other cited bullet in it) before `verify-pr`.
 
-To compare runs with and without the wiki, run with `ISSUE2PR_WIKI=off`: the two steps only pass their input on, and queries print `The wiki is off.`. A problem with the wiki never fails a run: when `wiki add` cannot add (for example on a malformed `entries.tsv`, or in a folder without a git commit), it prints a warning and still passes its input on. `run.json` and `issue2pr report` show how much each run used the wiki (see Telemetry).
+Every run with the wiki on also prunes it at its start (see `wiki prune` below), after the worktree is prepared, checking against the run's worktree (with `--in-place`, the checkout as it is on disk). The run's log says how many entries were removed and how many merged.
+
+To compare runs with and without the wiki, run with `ISSUE2PR_WIKI=off`: nothing is pruned, the two steps only pass their input on, and queries print `The wiki is off.`. A problem with the wiki never fails a run: when `wiki add` cannot add (for example on a malformed `entries.tsv`, or in a folder without a git commit), it prints a warning and still passes its input on, and when the prune at the start cannot run (a malformed `entries.tsv`, or no git repository), the log has a warning and the run goes on. `run.json` and `issue2pr report` show how much each run used the wiki (see Telemetry).
 
 `wiki add` reads a report on stdin and writes it to stdout unchanged, so it can sit in a chain of commands. It keeps each cited fact, a bullet with indented lines below whose backticked pieces are the code the claim rests on:
 
@@ -192,7 +194,7 @@ To compare runs with and without the wiki, run with `ISSUE2PR_WIKI=off`: the two
 
 The citation is `path:line` or `path:line-line`, followed by `:` and the claim. A bullet with no indented lines uses the backticked pieces of the claim; a bullet with no code at all is not kept. A code fragment is a backticked piece. A one-word piece (no whitespace, and at most one punctuation character besides `_` and `:`, such as `prune`, `Err` or `wiki::add`) says little about the code, so it is ignored when the bullet has any other piece. A bullet with only such pieces keeps them, and each must then be found as a whole word. A fact is valid while every fragment is still in the cited file, wherever it is and however the whitespace changed. Its line is that of its longest fragment. A fact that is stale when added is rejected. There is one entry per location (path and line): a fact replaces the entries with the same path and either the same current line or the same code, so the newest claim wins, and of several such bullets in one report the last wins. Claims are stored without the code they cite: backticked pieces of the claim that repeat the snippet are removed, together with a `/`, `...` or `…` between two of them. One-word pieces that are ignored as code stay, and a claim with nothing else left is kept as it is. The length of the cited range is kept (1 for `path:line` or a range that ends before it starts). The counts go to stderr. `ISSUE2PR_BLOCK` and `ISSUE2PR_RUN`, when set, are recorded as the block and run that reported the facts; the runner sets them for every block.
 
-`wiki prune` first drops the ignored one-word pieces from stored entries and strips the cited code from stored claims. It merges the entries that then share path and current line, or path and code (the newest wins); stale entries have no current line, so they merge only by code. Then it removes the entries that are stale and whose commit is in `HEAD`. It prints how many it removed and how many it merged. Stale entries from other commits, such as unmerged branches, are kept. All three commands check the files as they are on disk, uncommitted changes included. Nothing locks the file, so two `add` runs at the same time can lose entries.
+`wiki prune` first drops the ignored one-word pieces from stored entries and strips the cited code from stored claims. It merges the entries that then share path and current line, or path and code (the newest wins); stale entries have no current line, so they merge only by code. Then it removes the entries that are stale and whose commit is in `HEAD`. It prints how many it removed and how many it merged. Stale entries from other commits, such as unmerged branches, are kept. All three commands check the files as they are on disk, uncommitted changes included. Nothing locks the file, so two writers (`add`, `prune`, or the prune at a run's start) running at the same time can lose entries.
 
 `wiki query` is how agents read the wiki: a service block that allows `Bash(issue2pr wiki query:*)` gives an agent the command as a tool. It shows only valid entries, each at the line where its code is now, grouped by file and sorted by path and line. An entry covering more than one line shows as `L<start>-<end>`, where the end is the current start plus the length minus 1:
 
@@ -263,6 +265,7 @@ After the run, the outcome is measured in the result before the worktree is remo
 | Field | What it holds |
 |---|---|
 | `entries_start` | Entries in `entries.tsv` when the run started, stale ones included; null when the file could not be read |
+| `pruned` | Stale entries removed by the prune at the run's start (after `entries_start` was counted); null when the prune failed |
 | `entries_end` | The same when the run ended |
 | `queries` | Lines of `queries.jsonl` whose `run` is this run |
 | `shown` | Entries those queries showed |
@@ -277,7 +280,7 @@ Each run also appends one line to `<runs>/runs.jsonl`. Two commands read it:
 ./target/release/issue2pr harvest
 ```
 
-`report` prints a table of the last runs (`--last N`, `--json`): result, time, turns per agent, peak context, estimate-to-real ratio, permission denials, compactions and feedback rounds, wiki queries (`wiki q`; `-` when the wiki was off), diff, tests and the PR, with averages below. `harvest` asks `gh` for the current state of each run's PR and saves it as `pr.json` in the run folder: open, merged or closed, merge time, reviews, comments, commits and CI checks. Merged and closed PRs are skipped unless `--all` is given. `report` shows what `harvest` found.
+`report` prints a table of the last runs (`--last N`, `--json`): result, time, turns per agent, peak context, estimate-to-real ratio, permission denials, compactions and feedback rounds, wiki queries (`wiki q`; `-` when the wiki was off; `3 (-2)` is 3 queries and 2 entries pruned), diff, tests and the PR, with averages below. `harvest` asks `gh` for the current state of each run's PR and saves it as `pr.json` in the run folder: open, merged or closed, merge time, reviews, comments, commits and CI checks. Merged and closed PRs are skipped unless `--all` is given. `report` shows what `harvest` found.
 
 ### Analysis
 
