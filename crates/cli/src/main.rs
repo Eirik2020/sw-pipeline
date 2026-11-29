@@ -7,11 +7,11 @@ use pipeline::run::{run, Cfg};
 use pipeline::telemetry::{self, now_ms, Telemetry};
 use serde_json::json;
 use pipeline::workspace::{self, Workspace};
-use pipeline::{analysis, chart, signature, subsystem, validate, wiki, Pipeline};
+use pipeline::{adr, analysis, chart, signature, subsystem, validate, wiki, Pipeline};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
@@ -30,6 +30,15 @@ const USAGE: &str = "usage:
                                                drop weak (one-word) fragments, merge duplicates
   issue2pr wiki query [TERM...] [--path PREFIX]... [--limit N]
                                                show the valid wiki entries that match, or an index
+  issue2pr adr gate                            pass a report on stdin on; with ADR drafts, save
+                                               them and stop (exit 1)
+  issue2pr adr approve <draft-file> [--note TEXT]
+                                               approve a draft ADR, asked on the terminal
+  issue2pr adr status <ADR-NNN> <status> [--by ADR-MMM]
+                                               change an ADR's status, asked on the terminal
+  issue2pr adr check                           list unapproved and oversized ADR files
+  issue2pr adr query [TERM...] [--path P]... [--archive]
+                                               show the approved ADRs that match, or an index
 A pipeline is called like a function: each start block is an input, given by position or as
 --NAME VALUE (or --NAME=VALUE), and each pass block is an output.
 options:
@@ -335,6 +344,150 @@ fn wiki_cmd(args: &[String]) {
     }
 }
 
+/// Reads `adr query`'s arguments: terms, `--path` (repeated) and `--archive`. After `--`,
+/// everything is a term. Returns the terms, the paths and whether to search the archive.
+fn parse_adr_query(args: &[String]) -> (Vec<String>, Vec<String>, bool) {
+    let usage = |what: String| -> ! { die(&format!("{what}\n{USAGE}")) };
+    let (mut terms, mut paths, mut archive) = (vec![], vec![], false);
+    let mut flags = true;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if flags && a == "--" {
+            flags = false;
+            continue;
+        }
+        let Some(flag) = a.strip_prefix("--").filter(|_| flags) else {
+            if a.trim().is_empty() {
+                usage("a term is blank".into());
+            }
+            terms.push(a.clone());
+            continue;
+        };
+        let (name, inline) = match flag.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (flag, None),
+        };
+        match name {
+            "archive" if inline.is_none() => archive = true,
+            "path" => {
+                let value = inline.or_else(|| it.next().cloned()).unwrap_or_else(|| usage("--path needs a value".into()));
+                if value.is_empty() {
+                    usage("--path is empty".into());
+                }
+                paths.push(value);
+            }
+            _ => usage(format!("unknown option --{flag}")),
+        }
+    }
+    (terms, paths, archive)
+}
+
+/// Shows `text` and `question` on the terminal and reads the answer there, so that it cannot be
+/// piped. Only `y` or `yes` agrees.
+fn tty_confirm(text: &str, question: &str) -> Result<bool, String> {
+    let no_terminal = |e: std::io::Error| format!("there is no terminal to ask on (/dev/tty: {e})");
+    let mut tty = fs::OpenOptions::new().read(true).write(true).open("/dev/tty").map_err(no_terminal)?;
+    write!(tty, "{text}\n{question} ").and_then(|()| tty.flush()).map_err(no_terminal)?;
+    let mut answer = String::new();
+    std::io::BufReader::new(tty).read_line(&mut answer).map_err(no_terminal)?;
+    let answer = answer.trim();
+    Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
+}
+
+/// Approval is the owner's: a step of a run has a terminal but runs in the background, where
+/// reading it would hang.
+fn refuse_in_a_run() {
+    if env::var_os("ISSUE2PR_RUN").is_some() {
+        die("ADRs are approved by the owner in a terminal, not in a run (ISSUE2PR_RUN is set)");
+    }
+}
+
+/// `text` as one word of a shell command.
+fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The `adr` commands, on the store in the wiki folder in ISSUE2PR_WIKI.
+fn adr_cmd(args: &[String]) {
+    let folder = env::var_os("ISSUE2PR_WIKI").filter(|d| !d.is_empty() && d != "off").map(PathBuf::from);
+    let store = || folder.clone().unwrap_or_else(|| die("the wiki is off (ISSUE2PR_WIKI), so there is no ADR store"));
+    let max = || env_or("ISSUE2PR_ADR_BYTES", adr::DEFAULT_BYTES);
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["gate"] => {
+            let mut report = Vec::new();
+            std::io::stdin().read_to_end(&mut report).unwrap_or_else(|e| die(&format!("stdin: {e}")));
+            let text = std::str::from_utf8(&report).unwrap_or_else(|e| die(&format!("stdin: {e}")));
+            let run_dir = env::var_os("ISSUE2PR_RUN_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+            let drafts = adr::gate(text, run_dir.as_deref(), max()).unwrap_or_else(|e| die(&format!("adr: {e}")));
+            if drafts.is_empty() {
+                let mut out = std::io::stdout();
+                out.write_all(&report).and_then(|()| out.flush()).unwrap_or_else(|e| die(&format!("stdout: {e}")));
+                return;
+            }
+            let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string();
+            let prefix = folder
+                .as_deref()
+                .map_or_else(String::new, |w| format!("ISSUE2PR_WIKI={} ", shell_quoted(&absolute(w))));
+            for (path, draft) in &drafts {
+                eprintln!("{draft}\nTo approve it, run in your terminal:");
+                eprintln!("  {prefix}issue2pr adr approve {}\n", shell_quoted(&absolute(path)));
+            }
+            if folder.is_none() {
+                eprintln!("Set ISSUE2PR_WIKI to the wiki folder before approving.");
+            }
+            die(&format!("adr: {} draft(s) wait for approval, so the run stops here", drafts.len()));
+        }
+        ["approve", ..] => {
+            refuse_in_a_run();
+            let (draft, note) = match args[1..].iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                [draft] => (draft, ""),
+                [draft, "--note", note] | ["--note", note, draft] => (draft, note),
+                _ => die(USAGE),
+            };
+            match adr::approve(&store(), Path::new(draft), note, max(), &mut tty_confirm) {
+                Ok(Some((id, path))) => println!("approved {id}: {}", path.display()),
+                Ok(None) => die("not approved"),
+                Err(e) => die(&format!("adr: {e}")),
+            }
+        }
+        ["status", ..] => {
+            refuse_in_a_run();
+            let (id, status, by) = match args[1..].iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                [id, status] => (id, status, None),
+                [id, status, "--by", by] => (id, status, Some(by)),
+                _ => die(USAGE),
+            };
+            let status = status.parse::<adr::Status>().unwrap_or_else(|e| die(&format!("adr: {e}")));
+            match adr::set_status(&store(), id, status, by, &mut tty_confirm) {
+                Ok(Some(path)) => println!("{id} is {}: {}", status.as_str(), path.display()),
+                Ok(None) => die("not approved"),
+                Err(e) => die(&format!("adr: {e}")),
+            }
+        }
+        ["check"] => {
+            let problems = adr::check(&store(), max()).unwrap_or_else(|e| die(&format!("adr: {e}")));
+            for problem in &problems {
+                println!("{problem}");
+            }
+            if !problems.is_empty() {
+                die(&format!("adr: {} problem(s)", problems.len()));
+            }
+        }
+        ["query", ..] => {
+            let (terms, paths, archive) = parse_adr_query(&args[1..]);
+            let var = |key| env::var(key).ok().filter(|v| !v.is_empty());
+            let q = adr::Query { terms: &terms, paths: &paths, archive };
+            let (run, block) = (var("ISSUE2PR_RUN"), var("ISSUE2PR_BLOCK"));
+            let r = adr::query(&store(), &q, run.as_deref(), block.as_deref()).unwrap_or_else(|e| die(&format!("adr: {e}")));
+            if let Some(w) = r.warning {
+                eprintln!("issue2pr: {w}");
+            }
+            println!("{}", r.text);
+        }
+        _ => die(USAGE),
+    }
+}
+
 /// The folder name of the repository a `run` works on, which picks its `[repos.NAME]` settings.
 fn run_repo_name(args: &[String]) -> Option<String> {
     if args.first().map(String::as_str) != Some("run") {
@@ -363,9 +516,11 @@ fn main() {
         pipeline_path = PathBuf::from(path);
         args.drain(i..=i + 1);
     }
-    // The wiki needs the settings but no pipeline.
-    if args.first().map(String::as_str) == Some("wiki") {
-        return wiki_cmd(&args[1..]);
+    // The wiki and the ADRs need the settings but no pipeline.
+    match args.first().map(String::as_str) {
+        Some("wiki") => return wiki_cmd(&args[1..]),
+        Some("adr") => return adr_cmd(&args[1..]),
+        _ => {}
     }
     let p = load(&pipeline_path);
 
@@ -521,6 +676,17 @@ impl Record<'_> {
         // The folder's name is the run's name in the query log (ISSUE2PR_RUN).
         let wiki_run = cfg.root.file_name().unwrap_or_default().to_string_lossy();
         summary["wiki"] = json!(cfg.wiki.as_deref().map(|w| wiki::summary(w, &wiki_run, self.wiki_start, self.wiki_pruned)));
+        let changed: Vec<String> = outcome["changed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.as_str().map(String::from))
+            .collect();
+        // Like the wiki, the miss log never fails a run.
+        summary["adr"] = json!(cfg.wiki.as_deref().and_then(|w| adr::finish_run(w, &wiki_run, &changed).unwrap_or_else(|e| {
+            telemetry::log(&format!("WARNING: adr: {e}"));
+            None
+        })));
         let ended = now_ms();
         let outputs: serde_json::Map<String, serde_json::Value> = match result {
             Ok(o) => o.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect(),

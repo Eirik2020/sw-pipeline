@@ -46,6 +46,7 @@ Every block's process (agent calls, step commands and function blocks) gets thes
 |---|---|
 | `ISSUE2PR_WIKI` | The wiki folder (see Wiki), or `off` |
 | `ISSUE2PR_RUN` | The name of the run's folder |
+| `ISSUE2PR_RUN_DIR` | The absolute path of the run's folder, also inside subsystems (see ADRs) |
 | `ISSUE2PR_BLOCK` | The block's id, without the subsystems it is in |
 | `PATH` | The folder of the running `issue2pr` first, so `issue2pr` in a step or in an agent's Bash is the same build as the runner |
 
@@ -246,6 +247,67 @@ Each query appends one JSON object to `queries.jsonl` in the same folder, so tha
 | `shown` | Entries printed; 0 for the index |
 | `stale` | All stale entries in the wiki, whether or not they would match |
 
+## ADRs
+
+Architecture decision records (ADRs) are kept in the folder `adr/` inside the wiki folder, one decision per file, named `ADR-NNN-YYYY-MM-DD-slug.md`:
+
+```
+# ADR-012: One owner per UART (2026-11-29)
+
+ADR-012 - Status: accepted
+Tags: uart, ownership
+Paths: src/uart/, crates/core/src/run.rs
+Supersedes: ADR-004
+
+## Context
+...
+## Decision
+...
+## Rejected
+...
+## Consequences
+...
+```
+
+The statuses are `accepted`, `promoted`, `superseded` and `rejected`. `Tags` and `Paths` are comma-separated and required, and a path ending in `/` covers a folder. The `Supersedes` and `Promoted to: <path>` lines are optional; a draft can carry `Promoted to`, and no command adds it. All four sections are required, and no other `## ` heading is allowed. A file may have at most `ISSUE2PR_ADR_BYTES` bytes.
+
+Like `wiki`, the `adr` commands need no pipeline file, and use the wiki folder in `ISSUE2PR_WIKI`.
+
+### Drafts and the gate
+
+An agent that cannot write files carries its drafts in its report: a line `ADRs: N`, and a section `## Draft ADRs` with each draft in full, headed `# ADR-draft-N: Title (YYYY-MM-DD)`, with the line `Status: proposed`, then `Tags`, `Paths`, an optional `Supersedes` and the four sections. A draft ends at the next draft, at another `# ` heading, or at a `## ` heading that is not one of the four.
+
+`issue2pr adr gate` is a step command that reads such a report on stdin. With `ADRs: 0`, or no `ADRs:` line, it writes the report to stdout unchanged. With drafts, it writes each to `<run>/adr/draft-<slug>.md` (`ISSUE2PR_RUN_DIR`), prints each in full to stderr with the command that approves it, and exits 1, so the run stops. A wrong count, a draft with a bad shape or one over the size limit is an error, and nothing is written.
+
+### Approval
+
+Only the owner approves, in a terminal. No pipeline calls these commands and no service grants them:
+
+```
+ISSUE2PR_WIKI=/path/to/wiki issue2pr adr approve <draft-file> [--note TEXT]
+```
+```
+ISSUE2PR_WIKI=/path/to/wiki issue2pr adr status <ADR-NNN> <status> [--by ADR-MMM]
+```
+
+Both show the ADR in full and ask `[y/N]` on `/dev/tty`, so the answer cannot be piped. They refuse without a terminal, and when `ISSUE2PR_RUN` is set. `approve` gives the draft the next id, sets `Status: accepted` and writes it into `adr/`. The ADRs it supersedes get the status `superseded` and move to `adr/archive/`, otherwise unchanged. `status` changes the status line; superseded and rejected ADRs move to the archive, accepted and promoted ones move back. `--by` names the ADR that supersedes it.
+
+Each change appends a row to `adr/approvals.tsv`, tab-separated: id, the file's sha256, status, time in milliseconds since the Unix epoch, and note. **A file counts as an ADR only if the last row for its id has the file's current sha256.** A file without a row, or edited after its approval, is never returned by a query. `issue2pr adr check` lists such files, files over the size limit, and more than 20 active ADRs, and exits 1 when there are any.
+
+### Querying
+
+```
+issue2pr adr query [TERM...] [--path P]... [--archive]
+```
+
+A service that allows `Bash(issue2pr adr query:*)` gives an agent the command as a tool. With neither terms nor paths it prints an index of the active ADRs (`accepted` or `promoted`): id, title, tags and paths. Otherwise it prints the full text of each active ADR whose title, tags or body contains a term, ignoring case, or with a path that overlaps a `--path` (one is a prefix of the other). `--archive` also searches the archive, and marks what comes from it.
+
+### Query and miss logs
+
+Each query appends a line to `adr/queries.jsonl` with `time`, `run`, `block`, `terms`, `paths`, `archive` and `ids` (the ADRs shown; the index counts as showing the ADRs it lists). Nothing is logged when there is no `adr/` folder.
+
+When a run ends, each active ADR whose paths overlap the run's changed files, but that none of the run's queries showed, gets a line in `adr/misses.jsonl`: `time`, `run`, `id`, the overlapping `files`, and the `terms` of the run's ADR queries, which are candidates for aliases. Only committed changes are compared.
+
 ## Telemetry
 
 Every run records what happened in its artifact folder, so runs can be analysed and compared afterwards. Nothing extra needs to be switched on.
@@ -279,6 +341,8 @@ After the run, the outcome is measured in the result before the worktree is remo
 | `queries` | Lines of `queries.jsonl` whose `run` is this run |
 | `shown` | Entries those queries showed |
 | `blocks` | `queries` and `shown` for each block that queried |
+
+`summary.adr` says the same for the ADRs (see ADRs): `queries`, the number of ADR queries the run made; `ids`, the ADRs they showed; and `misses`, the ADRs logged as missed. It is null when the wiki is off or has no `adr/` folder.
 
 Each run also appends one line to `<runs>/runs.jsonl`. Two commands read it:
 
@@ -374,4 +438,5 @@ The factory is `SW_FACTORY`, or else a folder named `sw-factory` next to this ch
 | `ISSUE2PR_GENERATED` | unset | Path patterns of generated files for `analyze` (`*` within a folder, `**` across folders), a TOML array or a space-separated list; best set per repository in `[repos.NAME]` |
 | `ISSUE2PR_OTEL_ENDPOINT` | unset | OTLP endpoint for Claude Code's OpenTelemetry export |
 | `ISSUE2PR_OTEL_PROTOCOL` | `grpc` | OTLP protocol (`grpc`, `http/protobuf` or `http/json`) |
-| `ISSUE2PR_WIKI` | factory `wiki/<repo>/`, else off | Wiki folder; `off` or empty disables it. A relative path is relative to the current folder. A run creates the folder if it is missing. The `wiki` commands run by hand have no default: they are off when it is unset |
+| `ISSUE2PR_WIKI` | factory `wiki/<repo>/`, else off | Wiki folder; `off` or empty disables it. A relative path is relative to the current folder. A run creates the folder if it is missing. The `wiki` commands run by hand have no default: they are off when it is unset, and the `adr` commands other than `gate` fail |
+| `ISSUE2PR_ADR_BYTES` | 12000 | Largest size of one ADR file or draft, in bytes (see ADRs) |
