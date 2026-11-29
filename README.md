@@ -335,8 +335,10 @@ ISSUE2PR_MODEL = "sonnet"
 
 [repos.ferrohal-stm32]
 ISSUE2PR_OUTCOME_TEST = "cargo test --lib --features stm32f401re --target x86_64-unknown-linux-gnu"
-ISSUE2PR_REPO_TOOLS = ["Bash(checks/run.sh:*)", "Bash(python3 -I tools/:*)"]
+ISSUE2PR_REPO_TOOLS = ["Bash(checks/run.sh:*)", "Bash(python3 -I tools/*)"]
 ```
+
+In a tool pattern, `:*` matches whole words only: `Bash(python3 -I tools/:*)` allows `python3 -I tools/` followed by a space, so it never allows `python3 -I tools/check_names.py`. Use `*` for "anything here", as in `Bash(python3 -I tools/*)`. A run warns about a `:*` pattern that ends in `/`.
 
 The factory is `SW_FACTORY`, or else a folder named `sw-factory` next to this checkout. Without one, the tool uses its own `pipelines/` and `library/` and `~/.issue2pr`. In `settings.toml`, each line is a variable, like `ISSUE2PR_MODEL = "sonnet"`; a variable set in the environment wins over the file.
 
