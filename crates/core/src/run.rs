@@ -622,6 +622,10 @@ fn block_env(cfg: &Cfg, block: &str) -> Vec<(String, OsString)> {
     let mut vars: Vec<(String, OsString)> = vec![
         ("ISSUE2PR_WIKI".into(), wiki),
         ("ISSUE2PR_RUN".into(), run),
+        (
+            "ISSUE2PR_RUN_DIR".into(),
+            std::path::absolute(&cfg.root).unwrap_or_else(|_| cfg.root.clone()).into_os_string(),
+        ),
         ("ISSUE2PR_BLOCK".into(), block.into()),
     ];
     let exe = std::env::current_exe().ok();
@@ -908,10 +912,13 @@ mod tests {
     #[test]
     fn a_step_gets_the_block_environment() {
         let mut cfg = cfg("env");
-        let command = r#"["sh", "-c", 'echo "$ISSUE2PR_WIKI"; echo "$ISSUE2PR_RUN"; echo "$ISSUE2PR_BLOCK"; echo "${PATH%%:*}"']"#;
+        let command = r#"["sh", "-c", 'echo "$ISSUE2PR_WIKI"; echo "$ISSUE2PR_RUN"; echo "$ISSUE2PR_RUN_DIR"; echo "$ISSUE2PR_BLOCK"; echo "${PATH%%:*}"']"#;
         let exe = std::env::current_exe().unwrap();
         let run = cfg.root.file_name().unwrap().to_string_lossy().into_owned();
-        let expected = |wiki: &str| format!("{wiki}\n{run}\nsay\n{}", exe.parent().unwrap().display());
+        // The temp folder is absolute, so the run folder is given as it is.
+        let dir = cfg.root.clone();
+        assert!(dir.is_absolute() && dir.ends_with(&run));
+        let expected = |wiki: &str| format!("{wiki}\n{run}\n{}\nsay\n{}", dir.display(), exe.parent().unwrap().display());
         assert_eq!(step(&cfg, command, &[]), expected("off"));
         cfg.wiki = Some(cfg.root.join("wiki"));
         // The run is named after the top-level folder, also inside a subsystem.

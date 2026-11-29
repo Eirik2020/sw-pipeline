@@ -193,6 +193,17 @@ fn a_malformed_wiki_only_warns() {
 }
 
 #[test]
+fn a_run_records_its_use_of_the_adrs() {
+    let dir = setup("adr", "true");
+    let wiki = dir.join("wiki");
+    std::fs::create_dir_all(wiki.join("adr")).unwrap();
+    let (code, _, err) = cli(&dir, &dir.join("mine"), &[("ISSUE2PR_WIKI", wiki.to_str().unwrap())]);
+    assert_eq!(code, 0, "{err}");
+    let run = only_run(&dir);
+    assert_eq!(run["summary"]["adr"], serde_json::json!({"queries": 0, "ids": [], "misses": []}), "{run}");
+}
+
+#[test]
 fn every_run_gets_its_own_artifact_folder() {
     let dir = setup("folders", "true");
     for _ in 0..3 {
