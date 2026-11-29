@@ -49,11 +49,12 @@ ports = [
 [[block]]
 id = "implement"
 kind = "agent"
-role = "Implement the plan in your input context on branch issue-{issue}, then open a pull request that closes #{issue}."
+role = "Implement the plan for the issue in your input context on branch issue-{issue}, then open a pull request that closes #{issue}."
 skills = ["implementer"]
 x = 1160
 y = 180
 ports = [
+  { name = "issue", dir = "in", type = "context" },
   { name = "plan", dir = "in", type = "context" },
   { name = "log", dir = "out", type = "context" },
   { name = "fail", dir = "out", type = "error" },
@@ -127,6 +128,10 @@ to = "plan.issue"
 [[line]]
 from = "research.research"
 to = "plan.research"
+
+[[line]]
+from = "fetch-issue.issue"
+to = "implement.issue"
 
 [[line]]
 from = "plan.plan"
