@@ -232,6 +232,10 @@ fn run_tests(dir: &Path, command: &[String], limit: std::time::Duration, out: &P
     log(&format!("[outcome] running {shown} in the result"));
     let start = now_ms();
     let mut cmd = std::process::Command::new(&command[0]);
+    // Measure the result as anyone would build it, not with the runner's own settings.
+    for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("ISSUE2PR_")) {
+        cmd.env_remove(key);
+    }
     cmd.args(&command[1..]).current_dir(dir).env("CARGO_TERM_COLOR", "never");
     match crate::process::run(&mut cmd, None, limit, false, &shown) {
         Ok(o) => {
