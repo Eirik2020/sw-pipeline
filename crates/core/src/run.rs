@@ -641,6 +641,25 @@ fn run_step(cfg: &Cfg, b: &Block, inputs: &[(String, String)]) -> Result<String,
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// A step that sends its one context input on unchanged.
+fn passes_through(b: &Block) -> bool {
+    b.kind == Kind::Step && b.command == ["issue2pr", "wiki", "add"] && context_inputs(b).count() == 1
+}
+
+/// The block and port whose text reaches `block.port`, followed back through pass-through
+/// steps, and the (block, port) outputs of those steps.
+#[allow(clippy::type_complexity)]
+fn origin_of<'a>(p: &'a Pipeline, block: &str, port: &str) -> Option<(&'a Block, &'a str, Vec<(String, String)>)> {
+    let (mut src, mut sp) = p.source_of(block, port)?;
+    let mut passed = Vec::new();
+    while passes_through(src) {
+        passed.push((src.id.clone(), sp.to_string()));
+        let input = context_inputs(src).next()?;
+        (src, sp) = p.source_of(&src.id, input)?;
+    }
+    Some((src, sp, passed))
+}
+
 fn run_agent(
     cfg: &Cfg,
     p: &Pipeline,
@@ -684,10 +703,10 @@ fn run_agent(
             Err(over) => over,
         };
         let producer = ports.iter().rev().find_map(|port| {
-            let (src, sp) = p.source_of(&b.id, port)?;
-            (src.kind == Kind::Agent && sessions.contains_key(&src.id)).then_some((src, sp))
+            let (src, sp, passed) = origin_of(p, &b.id, port)?;
+            (src.kind == Kind::Agent && sessions.contains_key(&src.id)).then_some((src, sp, passed))
         });
-        let Some((src, sp)) = producer else {
+        let Some((src, sp, passed)) = producer else {
             return Err(format!(
                 "ERROR: input context for {} failed at compaction (~{} tokens, budget {})",
                 b.id, over.tokens, over.budget
@@ -745,6 +764,13 @@ fn run_agent(
                 "after": cfg.rel(&format!("{}.{sp}.v{round}.md", src.id)),
             }),
         );
+        // The steps in between are not run again: they would send the same text on, trimmed
+        // as every step's output is.
+        for (block, port) in passed {
+            let text = out.text.trim().to_string();
+            fs::write(cfg.file(&format!("{block}.{port}.md")), &text).ok();
+            values.insert((block, port), text);
+        }
         values.insert(key, out.text);
         sessions.insert(src.id.clone(), out.session);
     };
