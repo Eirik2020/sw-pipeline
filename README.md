@@ -36,6 +36,16 @@ A pipeline is called like a function or a program. Each `start` block is a named
 - Function blocks get the inputs as environment variables: input `issue` is `PIPELINE_INPUT_ISSUE`.
 - A subsystem block is a call of its inner pipeline, with the same contract: its input ports feed the inner start blocks, and placeholders inside use the inner pipeline's own inputs.
 - The editor's run form asks for one value per start block.
+- A step block gets its context inputs on stdin. A single input arrives as it is; several arrive as `# <port>` sections, each followed by its value, joined by a blank line, in port order. A step with no context inputs gets no stdin.
+
+Every block's process (agent calls, step commands and function blocks) gets these environment variables:
+
+| Variable | Value |
+|---|---|
+| `ISSUE2PR_WIKI` | The wiki folder (see Wiki), or `off` |
+| `ISSUE2PR_RUN` | The name of the run's folder |
+| `ISSUE2PR_BLOCK` | The block's id, without the subsystems it is in |
+| `PATH` | The folder of the running `issue2pr` first, so `issue2pr` in a step or in an agent's Bash is the same build as the runner |
 
 ## Function blocks
 
@@ -155,7 +165,7 @@ Both use the same backend and the same web editor. The backend only answers requ
 
 ## Wiki
 
-The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`. So far there are two commands, `add` and `prune`; both run in the target repository (any folder of it):
+The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`; a run picks the folder (see Settings) and sets the variable for its blocks. So far there are two commands, `add` and `prune`; both run in the target repository (any folder of it):
 
 ```
 ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki add < report.md
@@ -171,7 +181,7 @@ ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki prune
   It loops with `for &b in data {`.
 ```
 
-The citation is `path:line` or `path:line-line`, followed by `:` and the claim. A bullet with no indented lines uses the backticked pieces of the claim; a bullet with no code at all is not kept. A fact is valid while every piece is still in the cited file, wherever it is and however the whitespace changed. A fact that is stale when added is rejected, and one with the same path, snippet and claim as an entry replaces it. The counts go to stderr. `ISSUE2PR_BLOCK` and `ISSUE2PR_RUN`, when set, are recorded as the block and run that reported the facts (the runner does not set them yet).
+The citation is `path:line` or `path:line-line`, followed by `:` and the claim. A bullet with no indented lines uses the backticked pieces of the claim; a bullet with no code at all is not kept. A fact is valid while every piece is still in the cited file, wherever it is and however the whitespace changed. A fact that is stale when added is rejected, and one with the same path, snippet and claim as an entry replaces it. The counts go to stderr. `ISSUE2PR_BLOCK` and `ISSUE2PR_RUN`, when set, are recorded as the block and run that reported the facts; the runner sets them for every block.
 
 `wiki prune` removes the entries that are stale and whose commit is in `HEAD`. Stale entries from other commits, such as unmerged branches, are kept. Both commands check the files as they are on disk, uncommitted changes included. Nothing locks the file, so two `add` runs at the same time can lose entries.
 
@@ -196,7 +206,7 @@ Every run records what happened in its artifact folder, so runs can be analysed 
 |---|---|
 | `run.log` | Every `issue2pr:` log line of the run. |
 | `events.jsonl` | One JSON object per event, written as it happens, so a stopped run keeps what it got to. Events: `block_start`, `block_end` (time, outputs with sizes and where each goes downstream), `step` (command, exit code, time), `agent_call`, `context`, `compaction`, `feedback`, `pass`. |
-| `run.json` | The summary: result, timing, inputs, model, settings, the sw-pipeline commit, the pipeline file's git hash, the target's remote and base commit, per-agent totals, every block, and the outcome. |
+| `run.json` | The summary: result, timing, inputs, model, settings, the sw-pipeline commit, the pipeline file's git hash, the target's remote and base commit, the wiki folder (`wiki`, null when off), per-agent totals, every block, and the outcome. |
 | `<call>.jsonl` | Every message of one agent call, from `claude --output-format stream-json`: each tool call and result, and each request's token usage. `<call>.json` is the final result message. |
 | `<call>.prompt.md`, `<call>.stdin.md`, `<call>.out.md` | What each agent call was asked, what it got on stdin, and its answer. Calls are named after the block, plus `-compactN` or `-feedbackN`. |
 | `<agent>.context.md` | Exactly what an agent saw: the appended skills, the prompt and the input, with token estimates. |
@@ -275,4 +285,4 @@ The factory is `SW_FACTORY`, or else a folder named `sw-factory` next to this ch
 | `ISSUE2PR_OUTCOME_TIMEOUT` | 900 | Seconds that `cargo test` may take |
 | `ISSUE2PR_OTEL_ENDPOINT` | unset | OTLP endpoint for Claude Code's OpenTelemetry export |
 | `ISSUE2PR_OTEL_PROTOCOL` | `grpc` | OTLP protocol (`grpc`, `http/protobuf` or `http/json`) |
-| `ISSUE2PR_WIKI` | unset | Wiki folder; unset or `off` disables it. A relative path is relative to the current folder |
+| `ISSUE2PR_WIKI` | factory `wiki/<repo>/`, else off | Wiki folder; `off` or empty disables it. A relative path is relative to the current folder. A run creates the folder if it is missing. The `wiki` commands run by hand have no default: they are off when it is unset |

@@ -272,7 +272,7 @@ pub struct Env<'a> {
     /// The folder the function runs in.
     pub cwd: &'a Path,
     /// Extra environment variables for the function.
-    pub vars: &'a [(String, String)],
+    pub vars: &'a [(String, std::ffi::OsString)],
     /// How long the function may run before it is stopped.
     pub timeout: std::time::Duration,
 }

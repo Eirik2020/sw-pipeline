@@ -75,7 +75,8 @@ fn cli(dir: &Path, repo: &Path, env: &[(&str, &str)]) -> (i32, String, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_issue2pr"));
     cmd.arg("--pipeline").arg(dir.join("flow/p.toml")).args(["run", "--repo"]).arg(repo).arg("7");
     cmd.env("ISSUE2PR_OUT", dir.join("out"))
-        .env("SW_FACTORY", dir.join("no-factory"));
+        .env("SW_FACTORY", dir.join("no-factory"))
+        .env_remove("ISSUE2PR_WIKI");
     for (k, v) in env {
         cmd.env(k, v);
     }

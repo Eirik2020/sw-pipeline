@@ -68,6 +68,7 @@ fn cli(dir: &std::path::Path, args: &[&str]) -> (i32, String, String) {
         .args(args)
         .env("ISSUE2PR_OUT", dir.join("out"))
         .env("SW_FACTORY", dir.join("no-factory"))
+        .env_remove("ISSUE2PR_WIKI")
         .current_dir(dir)
         .output()
         .unwrap();
