@@ -1,5 +1,6 @@
 mod report;
 
+use pipeline::factory::Factory;
 use pipeline::overhead::Overhead;
 use pipeline::run::{run, Cfg};
 use pipeline::telemetry::{self, now_ms, Telemetry};
@@ -22,7 +23,8 @@ const USAGE: &str = "usage:
 A pipeline is called like a function: each start block is an input, given by position or as
 --NAME VALUE (or --NAME=VALUE), and each pass block is an output.
 options:
-  --pipeline <file>   pipeline file (default: ISSUE2PR_PIPELINE or pipelines/issue2pr.toml)
+  --pipeline <file>   pipeline file (default: ISSUE2PR_PIPELINE, else pipelines/issue2pr.toml in the
+                      factory (SW_FACTORY, or sw-factory next to this checkout), else the shipped one)
   --repo <dir>        repository to work on (default: the current folder). Each run works in a
                       fresh git worktree of it, at the newest commit of origin's default branch
   --in-place          work in the --repo folder itself instead of a worktree
@@ -33,10 +35,24 @@ fn die(msg: &str) -> ! {
     exit(1)
 }
 
+/// Where runs go: ISSUE2PR_OUT, else the factory's `runs/`, else `~/.issue2pr`.
 fn out_root() -> PathBuf {
-    env::var("ISSUE2PR_OUT").map(PathBuf::from).unwrap_or_else(|_| {
-        Path::new(&env::var("HOME").unwrap_or_else(|_| ".".into())).join(".issue2pr")
-    })
+    if let Ok(dir) = env::var("ISSUE2PR_OUT") {
+        return PathBuf::from(dir);
+    }
+    if let Some(f) = Factory::locate(&repo_root()) {
+        return f.runs();
+    }
+    Path::new(&env::var("HOME").unwrap_or_else(|_| ".".into())).join(".issue2pr")
+}
+
+/// The default pipeline: the factory's `pipelines/issue2pr.toml` when there is one, else the
+/// example that ships with the tool.
+fn default_pipeline() -> PathBuf {
+    Factory::locate(&repo_root())
+        .map(|f| f.pipelines().join("issue2pr.toml"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| repo_root().join("pipelines/issue2pr.toml"))
 }
 
 /// `git -C dir args`, trimmed stdout, or None.
@@ -189,10 +205,17 @@ fn print_outputs(outputs: &[(String, String)], json: bool) {
 }
 
 fn main() {
+    if let Some(f) = Factory::locate(&repo_root()) {
+        match f.apply_settings() {
+            Ok(set) if !set.is_empty() => eprintln!("issue2pr: settings from {}: {}", f.settings().display(), set.join(", ")),
+            Ok(_) => {}
+            Err(e) => die(&e),
+        }
+    }
     let mut args: Vec<String> = env::args().skip(1).collect();
     let mut pipeline_path = env::var("ISSUE2PR_PIPELINE")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| repo_root().join("pipelines/issue2pr.toml"));
+        .unwrap_or_else(|_| default_pipeline());
     if let Some(i) = args.iter().position(|a| a == "--pipeline") {
         let Some(path) = args.get(i + 1) else { die(USAGE) };
         pipeline_path = PathBuf::from(path);

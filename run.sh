@@ -11,8 +11,9 @@ if [ "${1:-}" = "--browser" ]; then
   mode=browser
   shift
 fi
-file=${1:-$PWD/pipelines/issue2pr.toml}
-case $file in /*) ;; *) file=$start/$file ;; esac
+# Without a file, the programs open the default pipeline: the factory's, else the shipped one.
+file=${1:-}
+case $file in ""|/*) ;; *) file=$start/$file ;; esac
 
 if [ "$mode" = desktop ] && ! pkg-config --exists webkit2gtk-4.1; then
   echo "The desktop program needs WebKitGTK. Install it with:" >&2
@@ -27,6 +28,6 @@ fi
 cargo build --release
 if [ "$mode" = desktop ]; then
   cargo build --release -p sw-desktop
-  exec ./target/release/sw-pipeline "$file"
+  exec ./target/release/sw-pipeline ${file:+"$file"}
 fi
-exec ./target/release/sw-server --pipeline "$file" --open
+exec ./target/release/sw-server ${file:+--pipeline "$file"} --open

@@ -26,6 +26,7 @@ fn run(name: &str, env: &[(&str, &str)]) -> Res {
         .arg(&repo)
         .env("PATH", path)
         .env("ISSUE2PR_OUT", dir.join("out"))
+        .env("SW_FACTORY", dir.join("no-factory"))
         .env("STUB_LOG", &log)
         .env("ISSUE2PR_WINDOW", "10000")
         .env("ISSUE2PR_OVERHEAD", "2000")
@@ -185,6 +186,7 @@ fn a_run_records_its_events_contexts_and_summary() {
     let report = Command::new(env!("CARGO_BIN_EXE_issue2pr"))
         .arg("report")
         .env("ISSUE2PR_OUT", dir.parent().unwrap())
+        .env("SW_FACTORY", dir.join("no-factory"))
         .output()
         .unwrap();
     let table = String::from_utf8_lossy(&report.stdout);
