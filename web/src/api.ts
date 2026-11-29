@@ -7,10 +7,27 @@ async function json<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export interface Listing {
+  dir: string;
+  parent: string | null;
+  dirs: string[];
+  files: string[];
+  startup: string;
+}
+
 const q = (file: string) => `?file=${encodeURIComponent(file)}`;
 
 export const api = {
-  list: () => fetch("/api/pipelines").then((r) => json<{ files: string[]; default: string }>(r)),
+  info: () => fetch("/api/info").then((r) => json<{ startup: string; native_dialogs: boolean }>(r)),
+  /** Shows a system file dialog on the backend's machine. Resolves to null if it was cancelled. */
+  dialog: (mode: "open" | "save", dir?: string, name?: string) =>
+    fetch("/api/dialog", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode, dir, name }),
+    }).then((r) => json<{ path: string | null }>(r)),
+  fs: (dir?: string) =>
+    fetch(`/api/fs${dir ? `?dir=${encodeURIComponent(dir)}` : ""}`).then((r) => json<Listing>(r)),
   load: (file: string) =>
     fetch(`/api/pipeline${q(file)}`).then((r) => json<{ pipeline: Pipeline; errors: string[] }>(r)),
   save: (file: string, p: Pipeline) =>

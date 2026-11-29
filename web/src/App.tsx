@@ -15,18 +15,40 @@ import {
 import { api } from "./api";
 import { BlockNode, GRID, type BlockNodeType } from "./BlockNode";
 import { Inspector } from "./Inspector";
+import { FileDialog } from "./FileDialog";
 import { defaultPorts, type Block, type Kind, type Line, type Pipeline, type PortType } from "./types";
 
 const nodeTypes = { block: BlockNode };
 
 type Dialog =
-  | { kind: "open"; files: string[] }
-  | { kind: "saveas"; files: string[]; name: string }
+  | { kind: "open" }
+  | { kind: "saveas" }
   | { kind: "discard"; what: string; then: () => void };
 
-function withExtension(name: string): string {
-  const n = name.trim();
-  return n === "" || n.endsWith(".toml") ? n : `${n}.toml`;
+const LAST = "sw-pipeline.file";
+
+function recall(): string | null {
+  try {
+    return localStorage.getItem(LAST);
+  } catch {
+    return null;
+  }
+}
+
+function remember(file: string) {
+  try {
+    localStorage.setItem(LAST, file);
+  } catch {
+    // Storage can be blocked. The editor then starts from the server's startup file.
+  }
+}
+
+function base(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
+function dirOf(path: string): string {
+  return path.slice(0, Math.max(path.lastIndexOf("/"), 1));
 }
 
 function portOf(blocks: Block[], end: string) {
@@ -78,6 +100,7 @@ export function App() {
   const [zoom, setZoom] = useState(1);
   const [file, setFile] = useState<string | null>(null);
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [native, setNative] = useState(false);
   const rf = useRef<ReactFlowInstance<BlockNodeType, Edge> | null>(null);
   const logRef = useRef<HTMLPreElement>(null);
 
@@ -102,18 +125,21 @@ export function App() {
   }, []);
 
   const openFile = useCallback(
-    async (name: string) => {
+    async (path: string): Promise<boolean> => {
       try {
-        const { pipeline, errors } = await api.load(name);
+        const { pipeline, errors } = await api.load(path);
         show(pipeline);
         setErrors(errors);
-        setFile(name);
+        setFile(path);
+        remember(path);
         setSelected(null);
         setDirty(false);
-        setStatus(`Opened ${name}`);
+        setStatus(`Opened ${base(path)}`);
         setTimeout(() => rf.current?.fitView(), 50);
+        return true;
       } catch (e) {
-        setStatus(`Could not open ${name}: ${(e as Error).message}`);
+        setStatus(`Could not open ${path}: ${(e as Error).message}`);
+        return false;
       }
     },
     [show],
@@ -121,10 +147,13 @@ export function App() {
 
   useEffect(() => {
     api.skills().then(setSkills).catch(() => {});
-    api
-      .list()
-      .then((l) => openFile(l.default))
-      .catch((e) => setStatus(`Could not load the pipeline: ${e.message}`));
+    (async () => {
+      const info = await api.info();
+      setNative(info.native_dialogs);
+      const last = recall();
+      if (last && (await openFile(last))) return;
+      await openFile(info.startup);
+    })().catch((e) => setStatus(`Could not load the pipeline: ${e.message}`));
   }, [openFile]);
 
   useEffect(() => {
@@ -242,10 +271,13 @@ export function App() {
       const r = await api.save(name, pipeline);
       setErrors(r.errors);
       setFile(name);
+      remember(name);
       setDirty(false);
       setDialog(null);
       setStatus(
-        r.errors.length ? `Saved ${name} with ${r.errors.length} problem(s)` : `Saved ${name}, pipeline is valid`,
+        r.errors.length
+          ? `Saved ${base(name)} with ${r.errors.length} problem(s)`
+          : `Saved ${base(name)}, pipeline is valid`,
       );
       return true;
     } catch (e) {
@@ -254,13 +286,21 @@ export function App() {
     }
   };
 
-  const saveAs = async () => {
+  /** Asks the backend for a system file dialog. Used when the editor runs as a desktop program. */
+  const pickNative = async (mode: "open" | "save"): Promise<string | null> => {
     try {
-      const l = await api.list();
-      setDialog({ kind: "saveas", files: l.files, name: file ?? "" });
+      const r = await api.dialog(mode, file ? dirOf(file) : undefined, file ? base(file) : undefined);
+      return r.path;
     } catch (e) {
-      setStatus(`Could not list pipelines: ${(e as Error).message}`);
+      setStatus(`The file dialog failed: ${(e as Error).message}`);
+      return null;
     }
+  };
+
+  const saveAs = async () => {
+    if (!native) return setDialog({ kind: "saveas" });
+    const path = await pickNative("save");
+    if (path) await saveTo(path);
   };
 
   const save = () => (file ? saveTo(file) : saveAs());
@@ -283,13 +323,10 @@ export function App() {
 
   const open = () =>
     guarded("open another pipeline", async () => {
-      try {
-        const l = await api.list();
-        setDialog({ kind: "open", files: l.files });
-      } catch (e) {
-        setDialog(null);
-        setStatus(`Could not list pipelines: ${(e as Error).message}`);
-      }
+      if (!native) return setDialog({ kind: "open" });
+      setDialog(null);
+      const path = await pickNative("open");
+      if (path) await openFile(path);
     });
 
   const anySelected = nodes.some((n) => n.selected) || edges.some((e) => e.selected);
@@ -298,6 +335,10 @@ export function App() {
       nodes: nodes.filter((n) => n.selected),
       edges: edges.filter((e) => e.selected),
     });
+
+  useEffect(() => {
+    document.title = `${file ? base(file) : "untitled"}${dirty ? " *" : ""} - sw-pipeline`;
+  }, [file, dirty]);
 
   const saveRef = useRef(save);
   saveRef.current = save;
@@ -346,7 +387,7 @@ export function App() {
         <div className="strip-tabs">
           <span className="strip-tab active">PIPELINE</span>
           <span className="strip-title">
-            {file ?? "untitled"}
+            {file ? base(file) : "untitled"}
             {dirty ? " *" : ""} · sw-pipeline
           </span>
         </div>
@@ -499,8 +540,8 @@ export function App() {
       </main>
 
       <footer className="statusbar">
-        <span className="status">
-          {file ?? "untitled"}: {state}
+        <span className="status" title={file ?? undefined}>
+          {file ? base(file) : "untitled"}: {state}
         </span>
         <span>{Math.round(zoom * 100)}%</span>
         <span>
@@ -511,64 +552,28 @@ export function App() {
       {dialog && (
         <div className="modal-back" onClick={() => setDialog(null)}>
           <div className="modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
-            {dialog.kind === "open" && (
-              <>
-                <h3>Open pipeline</h3>
-                {dialog.files.length === 0 && <p className="muted">No pipeline files in the folder yet.</p>}
-                <ul className="files">
-                  {dialog.files.map((f) => (
-                    <li key={f}>
-                      <button
-                        className={f === file ? "current" : ""}
-                        onClick={() => {
-                          setDialog(null);
-                          openFile(f);
-                        }}
-                      >
-                        {f}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-                <div className="modal-actions">
-                  <button onClick={() => setDialog(null)}>Cancel</button>
-                </div>
-              </>
-            )}
-            {dialog.kind === "saveas" && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const name = withExtension(dialog.name);
-                  if (name) saveTo(name);
+            {dialog.kind !== "discard" && (
+              <FileDialog
+                mode={dialog.kind === "open" ? "open" : "save"}
+                dir={file ? dirOf(file) : undefined}
+                name={file ? base(file) : ""}
+                current={file}
+                onPick={(path) => {
+                  if (dialog.kind === "open") {
+                    setDialog(null);
+                    openFile(path);
+                  } else {
+                    saveTo(path);
+                  }
                 }}
-              >
-                <h3>Save pipeline as</h3>
-                <label htmlFor="save-name">File name</label>
-                <input
-                  id="save-name"
-                  autoFocus
-                  value={dialog.name}
-                  onChange={(e) => setDialog({ ...dialog, name: e.target.value })}
-                />
-                {dialog.files.includes(withExtension(dialog.name)) && (
-                  <p className="warn-text">{withExtension(dialog.name)} exists and will be overwritten.</p>
-                )}
-                <div className="modal-actions">
-                  <button type="button" onClick={() => setDialog(null)}>
-                    Cancel
-                  </button>
-                  <button id="save-confirm" type="submit" className="default" disabled={!dialog.name.trim()}>
-                    {dialog.files.includes(withExtension(dialog.name)) ? "Overwrite" : "Save"}
-                  </button>
-                </div>
-              </form>
+                onCancel={() => setDialog(null)}
+              />
             )}
             {dialog.kind === "discard" && (
               <>
                 <h3>Unsaved changes</h3>
                 <p>
-                  {file ?? "This pipeline"} has unsaved changes. They are lost if you {dialog.what}.
+                  {file ? base(file) : "This pipeline"} has unsaved changes. They are lost if you {dialog.what}.
                 </p>
                 <div className="modal-actions">
                   <button onClick={() => setDialog(null)}>Cancel</button>

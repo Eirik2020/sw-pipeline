@@ -14,6 +14,7 @@ See [docs/design.md](docs/design.md) for the decisions behind it.
 | `crates/core` | Rust library: model, validation, chart export, headless runner. No UI code. |
 | `crates/cli` | `issue2pr`: run, validate or chart a pipeline from the terminal. |
 | `crates/server` | `sw-server`: HTTP/JSON API plus live run events. No UI code. |
+| `crates/desktop` | `sw-pipeline`: a window around the web editor, plus system file dialogs. Optional: not built by a plain `cargo build`. |
 | `web/` | React Flow editor. It talks only to the server's API, so it can be replaced. |
 | `skills/` | Skills that agent blocks load. |
 
@@ -45,15 +46,29 @@ Validate the pipeline, or print it as a Mermaid flowchart:
 ./target/release/issue2pr graph
 ```
 
-Editor (builds the web app once, then serves it with the API on http://127.0.0.1:8787):
+Editor as a desktop program, on Linux. It needs WebKitGTK once:
 ```
-cd web && npm install && npm run build && cd ..
-```
-```
-./target/release/sw-server --web web/dist
+sudo apt install libwebkit2gtk-4.1-dev
 ```
 
-In the editor, New, Open, Save and Save as work on the `.toml` files in the pipeline folder (the folder of `--pipeline`, by default `pipelines/`). Select a block or a line and press Delete or Backspace to remove it. Ctrl+S saves.
+This builds what is missing and opens the editor in its own window:
+```
+./run.sh
+```
+
+Start it on another pipeline file:
+```
+./run.sh ~/pipelines/my-flow.toml
+```
+
+New, Open, Save and Save as work like in any desktop program: Open and Save as use the system file dialogs, and a pipeline can live in any folder as a `.toml` file. The window title shows the open file. Select a block or a line and press Delete or Backspace to remove it. Ctrl+S saves.
+
+Editor in a browser tab instead, with no extra packages. The file dialogs are then drawn in the page, and browse the folders of the machine the server runs on:
+```
+./run.sh --browser
+```
+
+Both use the same backend and the same web editor. The backend only answers requests addressed to localhost, and it only reads and writes `.toml` files.
 
 ## Tests
 

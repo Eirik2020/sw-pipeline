@@ -52,3 +52,4 @@ Issue in, pull request out. The user reviews only the PR. This is a proof of con
 - Agent tools are derived from the services the agent's transaction ports are wired to (repo-read, repo-write, github-pr).
 - A block failure travels its error line to the fail block, and the run ends with `FAIL at <block> -> <fail block>: <message>`.
 - The editor is React Flow in the browser (Claude's choice, since the user left the frontend open). It only uses the server's JSON API, which is the decoupling the user asked for.
+- The desktop program (`crates/desktop`) is a thin shell (user chose a native window over a browser tab): it starts the same backend on a free local port, shows the web editor in a WebKitGTK window, and hands the backend a system file dialog. The editor asks the backend for a dialog over the API and falls back to its own in-page dialog when the backend has none, so the headless server and the browser route keep working unchanged.
