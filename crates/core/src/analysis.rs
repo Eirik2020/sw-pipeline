@@ -572,6 +572,7 @@ pub fn analyze_run(dir: &Path) -> Option<Value> {
     let mut agents = serde_json::Map::new();
     let mut friction = Vec::new();
     let mut tags = serde_json::Map::new();
+    let mut reads_by_file: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
     for name in agents_of(&run) {
         let call_ev = events.iter().find(|e| e["event"] == "agent_call" && e["name"] == name.as_str() && e["call"] == "task").cloned().unwrap_or(Value::Null);
         let ctx_ev = events.iter().find(|e| e["event"] == "context" && e["block"] == name.as_str()).cloned().unwrap_or(Value::Null);
@@ -580,6 +581,23 @@ pub fn analyze_run(dir: &Path) -> Option<Value> {
         classify_calls(&mut calls);
         let wall = run["summary"]["agents"][&name]["duration_ms"].as_i64().or_else(|| Some(tr.end? - tr.start?)).unwrap_or(0);
         let tool_ms: i64 = calls.iter().map(Call::ms).sum();
+        // A tool result stays in the context of every later request, so its cost is its size
+        // times the requests that follow it: the "carried" tokens, re-read from the cache each time.
+        let n_req = tr.requests.len();
+        let later = |c: &Call| n_req.saturating_sub(c.req + 1) as f64;
+        let carried = |c: &Call| c.ctx_added * later(c);
+        for c in &calls {
+            let file = match c.name.as_str() {
+                "Read" => Some(tidy_path(&c.command())),
+                "Bash" if c.command().starts_with("cat ") => Some(tidy_path(c.command().trim_start_matches("cat ").trim())),
+                _ => None,
+            };
+            if let Some(f) = file {
+                *reads_by_file.entry(f).or_default().entry(name.clone()).or_default() += c.ctx_added;
+            }
+        }
+        let mut top: Vec<&Call> = calls.iter().collect();
+        top.sort_by(|a, b| carried(b).total_cmp(&carried(a)));
         let mut cats = serde_json::Map::new();
         for cat in CATEGORIES {
             let cs: Vec<&Call> = calls.iter().filter(|c| c.category == cat).collect();
@@ -590,6 +608,7 @@ pub fn analyze_run(dir: &Path) -> Option<Value> {
                 "calls": cs.len(),
                 "ms": cs.iter().map(|c| c.ms()).sum::<i64>(),
                 "ctx_tokens": cs.iter().map(|c| c.ctx_added).sum::<f64>().round(),
+                "carried_tokens": cs.iter().map(|c| carried(c)).sum::<f64>().round(),
             }));
         }
         let wasted: Vec<&Call> = calls.iter().filter(|c| c.waste.is_some()).collect();
@@ -662,6 +681,14 @@ pub fn analyze_run(dir: &Path) -> Option<Value> {
                 "by_kind": waste_by,
             },
             "whole_file_reads": whole_reads,
+            "carried_tokens": calls.iter().map(|c| carried(c)).sum::<f64>().round(),
+            "top_carried": top.iter().take(5).map(|c| json!({
+                "tool": c.name,
+                "command": short(&tidy_path(&c.command()), 80),
+                "ctx_tokens": c.ctx_added.round(),
+                "later_requests": later(c),
+                "carried_tokens": carried(c).round(),
+            })).collect::<Vec<_>>(),
             "report": call_ev["report"],
             "timeline": calls.iter().map(|c| json!({
                 "req": c.req,
@@ -670,6 +697,7 @@ pub fn analyze_run(dir: &Path) -> Option<Value> {
                 "waste": c.waste,
                 "ms": c.ms(),
                 "ctx_tokens": c.ctx_added.round(),
+                "carried_tokens": carried(c).round(),
                 "command": short(&tidy_path(&c.command()), 110),
             })).collect::<Vec<_>>(),
         }));
@@ -705,6 +733,11 @@ pub fn analyze_run(dir: &Path) -> Option<Value> {
         "research_use": flow,
         "plan_vs_outcome": plan_vs_outcome(dir, &run, &plan, &report),
         "friction": friction,
+        "shared_reads": reads_by_file
+            .iter()
+            .filter(|(_, by)| by.len() > 1)
+            .map(|(f, by)| json!({ "file": f, "agents": by.iter().map(|(k, v)| (k.clone(), json!(v.round()))).collect::<serde_json::Map<_, _>>() }))
+            .collect::<Vec<_>>(),
     }))
 }
 
@@ -891,6 +924,44 @@ pub fn report(runs: &[Value], skipped: &[String]) -> String {
         })
         .collect();
     out.push_str(&table(&["run", "citations used", "cited files in plan", "research spans in plan", "plan spans new", "planner reads"], &rows));
+
+    out.push_str("\n## Context carried\n\nA tool result is re-read from the cache by every later request, so what it costs is its size times the requests after it (carried tokens). This is where skill changes save the most: reading less, later, or in ranges.\n\n");
+    let mut rows = Vec::new();
+    for a in runs {
+        for n in &names {
+            let g = ag(a, n);
+            if g.is_null() || g["calls"].as_u64().unwrap_or(0) == 0 {
+                continue;
+            }
+            let total = g["carried_tokens"].as_f64().unwrap_or(0.0);
+            let reads = g["categories"]["read"]["carried_tokens"].as_f64().unwrap_or(0.0);
+            let t = &g["top_carried"][0];
+            rows.push(vec![
+                label(a),
+                n.clone(),
+                kt(g["cache_read_tokens"].as_f64()),
+                kt(Some(total)),
+                if total > 0.0 { format!("{:.0}%", reads * 100.0 / total) } else { "-".into() },
+                g["whole_file_reads"].to_string(),
+                format!("{} `{}` ({} × {})", kt(t["carried_tokens"].as_f64()), t["command"].as_str().unwrap_or("").replace('`', "'"), kt(t["ctx_tokens"].as_f64()), t["later_requests"]),
+            ]);
+        }
+    }
+    out.push_str(&table(&["run", "agent", "cache read", "carried", "of it reads", "whole-file reads", "largest (size × later requests)"], &rows));
+    out.push_str("\nFiles read by more than one agent (each agent pays for its own read):\n\n");
+    let rows: Vec<Vec<String>> = runs
+        .iter()
+        .filter_map(|a| {
+            let s = a["shared_reads"].as_array()?;
+            if s.is_empty() {
+                return None;
+            }
+            let three = s.iter().filter(|x| x["agents"].as_object().map_or(0, |m| m.len()) >= 3).count();
+            let toks: f64 = s.iter().flat_map(|x| x["agents"].as_object().into_iter().flatten().filter_map(|(_, v)| v.as_f64())).sum();
+            Some(vec![label(a), s.len().to_string(), three.to_string(), kt(Some(toks))])
+        })
+        .collect();
+    out.push_str(&table(&["run", "files read by 2+ agents", "by 3 agents", "tokens of those reads"], &rows));
 
     out.push_str("\n## Friction\n\n");
     let mut by_cause: BTreeMap<String, Vec<String>> = BTreeMap::new();
