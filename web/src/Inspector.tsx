@@ -117,7 +117,7 @@ export function Inspector({
 
       {b.kind === "function" && (
         <>
-          <label htmlFor="block-source">Code file (Rust, relative to the pipeline file)</label>
+          <label htmlFor="block-source">Code file (.rs for Rust, .py for Python, relative to the pipeline file)</label>
           <input id="block-source" value={source} onChange={(e) => set({ source: e.target.value })} />
           <div className="row fn-actions">
             <button id="fn-edit" disabled={!file || !source} onClick={editCode}>
@@ -129,7 +129,9 @@ export function Inspector({
           </div>
           <p className="muted note">
             {file
-              ? "The arguments of `pub fn run` are the inputs. Its return value gives the outputs."
+              ? source.endsWith(".py")
+                ? "The arguments of `def run` are the inputs. Its return value (str, or class Out) gives the outputs."
+                : "The arguments of `pub fn run` are the inputs. Its return value gives the outputs."
               : "Save the pipeline first, so the code file has a folder to live in."}
           </p>
         </>

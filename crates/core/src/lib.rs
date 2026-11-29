@@ -5,6 +5,7 @@ pub mod chart;
 pub mod function;
 pub mod model;
 pub mod package;
+pub mod python;
 pub mod run;
 pub mod subsystem;
 pub mod validate;

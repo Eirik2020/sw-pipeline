@@ -347,13 +347,13 @@ struct FunctionInfo {
     problem: Option<String>,
 }
 
-/// The code file of a function block: a relative `.rs` path below the pipeline file's folder.
+/// The code file of a function block: a relative `.rs` or `.py` path below the pipeline file's folder.
 fn function_file(app: &App, file: &Option<String>, source: &str) -> Result<PathBuf, ApiError> {
     let rel = Path::new(source);
     let inside = rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
-    if !inside || rel.extension().is_none_or(|e| e != "rs") {
+    if !inside || function::Lang::of(rel).is_none() {
         return Err(bad(format!(
-            "\"{source}\" is not a valid code file: use a relative path ending in .rs"
+            "\"{source}\" is not a valid code file: use a relative path ending in .rs (Rust) or .py (Python)"
         )));
     }
     let pipeline = resolve(app, file)?;
@@ -363,7 +363,7 @@ fn function_file(app: &App, file: &Option<String>, source: &str) -> Result<PathB
 fn describe(path: &Path) -> FunctionInfo {
     let read = std::fs::read_to_string(path);
     let sig = match &read {
-        Ok(src) => function::signature(src),
+        Ok(src) => function::signature_of(path, src),
         Err(_) => Err("the code file does not exist yet".to_string()),
     };
     FunctionInfo {
@@ -443,7 +443,7 @@ async fn post_function(
             std::fs::create_dir_all(dir).map_err(bad)?;
         }
         let id = req.id.as_deref().unwrap_or("function");
-        std::fs::write(&path, function::template(id)).map_err(bad)?;
+        std::fs::write(&path, function::template_for(&path, id)).map_err(bad)?;
     }
     match req.action.as_str() {
         "create" => {}

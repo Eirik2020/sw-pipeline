@@ -56,7 +56,7 @@ pub struct Block {
     pub command: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
-    /// Function blocks: the Rust file with the block's code. Subsystem blocks: the inner pipeline's
+    /// Function blocks: the Rust (.rs) or Python (.py) file with the block's code. Subsystem blocks: the inner pipeline's
     /// file. Relative to the pipeline file's folder.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,

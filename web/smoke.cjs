@@ -125,6 +125,23 @@ function check(ok, what) {
   await page.click("text=Delete block");
   await page.waitForSelector("text=Pipeline is valid");
 
+  const pyFile = `${process.env.SMOKE_DIR}/functions/function-1.py`;
+  await page.click("text=+ python");
+  await page.waitForSelector("text=Created functions/function-1.py");
+  check(fs.readFileSync(pyFile, "utf8").includes("def run(input: str) -> str:"), "a new Python function block gets a Python template");
+  fs.writeFileSync(
+    pyFile,
+    "from dataclasses import dataclass\n\n@dataclass\nclass Out:\n    title: str\n    body: str\n\n" +
+      "def run(issue: str, research: str) -> Out:\n    raise Exception(issue + research)\n",
+  );
+  await page.click("#fn-sync");
+  await page.waitForSelector("text=Ports of function-1 updated");
+  const pyPorts = await page.locator("table.ports tr td:first-child").allInnerTexts();
+  check(pyPorts.join(",") === "issue,research,title,body,fail", "ports follow the Python signature");
+  fs.unlinkSync(pyFile);
+  await page.click("text=Delete block");
+  await page.waitForSelector("text=Pipeline is valid");
+
   const otherDir = `${process.env.SMOKE_DIR}/other`;
   fs.mkdirSync(otherDir, { recursive: true });
   fs.writeFileSync(`${otherDir}/flow.toml`, "");

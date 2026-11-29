@@ -52,7 +52,8 @@ fn copy_at(
                 let src = from.join(&b.source);
                 let code = fs::read_to_string(&src)
                     .map_err(|e| format!("{}: cannot read its code {}: {e}", b.id, src.display()))?;
-                let rel = free(to, "functions", &b.id, "rs");
+                let ext = Path::new(&b.source).extension().and_then(|e| e.to_str()).unwrap_or("rs");
+                let rel = free(to, "functions", &b.id, ext);
                 let dest = to.join(&rel);
                 fs::create_dir_all(dest.parent().expect("has a folder")).map_err(|e| e.to_string())?;
                 fs::write(&dest, code).map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
