@@ -252,11 +252,11 @@ Every run records what happened in its artifact folder, so runs can be analysed 
 | `<step>.stderr.txt` | A step's stderr, when there was any. |
 | `outcome-tests.log` | `cargo test` output of the result (see below). |
 
-An `agent_call` event has the call's turns, time, token usage, list-price cost (nothing is billed per token on a subscription login), permission denials and what was denied, the tools and MCP servers the session started with, tool calls by tool, failed tool results, the context of each model request (`contexts`, `first_context`, `peak_context`), and the start-of-task estimate next to the real first context (`est`, `est_vs_real`). That shows how good the context check is.
+An `agent_call` event has the call's turns, time, token usage, list-price cost (nothing is billed per token on a subscription login), permission denials and what was denied, the tools and MCP servers the session started with, tool calls by tool, failed tool results, the context of each model request (`contexts`, `first_context`, `peak_context`), and the start-of-task estimate next to the real first context (`est`, `est_vs_real`). The estimate counts the repository's own `CLAUDE.md` files and their `@` imports (`est.memory`) apart from Claude's overhead, since they differ by repository. That shows how good the context check is.
 
 The implementer ends with a report: a `Status: done | partial | blocked` line and a `Deviations: N` line, then the PR, each plan step as done, changed or skipped, every deviation from the plan with its reason, verification results and open issues. The report is the `implement.log` package. Any agent's final answer that starts with those two lines has them recorded as `report` in its `agent_call` event, and the last one becomes `last_report` in `run.json` and the status column of `issue2pr report`.
 
-After the run, the outcome is measured in the result before the worktree is removed: commits and diff since the base commit, the changed files, and for a Cargo project the `cargo test` pass and fail counts (`ISSUE2PR_OUTCOME_TESTS=0` turns that off). A PR URL in the outputs becomes `pr_url`.
+After the run, the outcome is measured in the result before the worktree is removed: commits and diff since the base commit, the changed files, and for a Cargo project the `cargo test` pass and fail counts (`ISSUE2PR_OUTCOME_TESTS=0` turns that off, and `ISSUE2PR_OUTCOME_TEST` sets another command). When no test binary reported (the tests did not build, as a plain `cargo test` does not for a crate that builds for an embedded target), `ran` is false, and `report` shows "no run" instead of 0 passed. A PR URL in the outputs becomes `pr_url`.
 
 `summary.wiki` in `run.json` says what the run did with the wiki; it is null when the wiki is off.
 
@@ -325,6 +325,16 @@ sw-factory/
 
 Everything a run leaves goes in its run folder: the git worktree, the agents' scratch files and Claude Code's caches (`tmp/` and `cache/`, as each agent gets `TMPDIR` and `XDG_CACHE_HOME` there), and, moved there when the run ends, Claude Code's own transcript, file-history and session-env files for the run's sessions (`claude/`). `issue2pr tidy` does the same for runs made before this. Claude Code's login and settings stay in `~/.claude`.
 
+Settings for one target repository go in a `[repos.NAME]` table of `settings.toml`, where NAME is the repository's folder name. They apply only to runs on that repository and win over the file's top-level settings; the environment still wins over both:
+
+```toml
+ISSUE2PR_MODEL = "sonnet"
+
+[repos.ferrohal-stm32]
+ISSUE2PR_OUTCOME_TEST = "cargo test --lib --features stm32f401re --target x86_64-unknown-linux-gnu"
+ISSUE2PR_REPO_TOOLS = ["Bash(checks/run.sh:*)", "Bash(python3 -I tools/:*)"]
+```
+
 The factory is `SW_FACTORY`, or else a folder named `sw-factory` next to this checkout. Without one, the tool uses its own `pipelines/` and `library/` and `~/.issue2pr`. In `settings.toml`, each line is a variable, like `ISSUE2PR_MODEL = "sonnet"`; a variable set in the environment wins over the file.
 
 ## Settings
@@ -343,7 +353,9 @@ The factory is `SW_FACTORY`, or else a folder named `sw-factory` next to this ch
 | `ISSUE2PR_OUT` | factory `runs/`, else `~/.issue2pr` | Where run artifacts go |
 | `ISSUE2PR_AGENT_TIMEOUT` | 1800 | Seconds one agent call may take before it is stopped and the run fails |
 | `ISSUE2PR_STEP_TIMEOUT` | 300 | Seconds one step command or function block may take |
-| `ISSUE2PR_OUTCOME_TESTS` | 1 | Run `cargo test` in the result of a Cargo project after the run (0 turns it off) |
+| `ISSUE2PR_OUTCOME_TESTS` | 1 | Run the tests in the result after the run (0 turns it off) |
+| `ISSUE2PR_OUTCOME_TEST` | `cargo test` (Cargo projects only) | The outcome's test command, split at whitespace, such as `cargo test --lib --features stm32f401re --target x86_64-unknown-linux-gnu` for a crate that builds for an embedded target by default. Set, it runs in any repository |
+| `ISSUE2PR_REPO_TOOLS` | none | Tools added to every agent that can change files (has Edit or Write): the repository's own check commands, such as `Bash(checks/run.sh:*)`. One per line, or a list in `settings.toml` |
 | `ISSUE2PR_OUTCOME_TIMEOUT` | 900 | Seconds that `cargo test` may take |
 | `ISSUE2PR_OTEL_ENDPOINT` | unset | OTLP endpoint for Claude Code's OpenTelemetry export |
 | `ISSUE2PR_OTEL_PROTOCOL` | `grpc` | OTLP protocol (`grpc`, `http/protobuf` or `http/json`) |

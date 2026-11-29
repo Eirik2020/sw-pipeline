@@ -51,3 +51,24 @@ fn earlier_runs_are_read_from_their_event_files() {
     std::fs::write(root.join("run-a/events.jsonl"), text.join("\n")).unwrap();
     assert_eq!(Overhead::learn(&root).for_tools(&tools(&["Read"])), (6_600, Source::Measured(1)));
 }
+
+#[test]
+fn memory_counts_the_repository_claude_md_and_its_imports_once() {
+    let dir = std::env::temp_dir().join(format!("issue2pr-memory-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    assert_eq!(pipeline::overhead::memory_tokens(&dir), 0);
+    std::fs::write(dir.join("CLAUDE.md"), "@AGENTS.md @missing.md").unwrap(); // 22 chars: 6
+    std::fs::write(dir.join("AGENTS.md"), format!("{} @docs/a.md @CLAUDE.md", "x".repeat(400))).unwrap(); // 423: 106
+    std::fs::write(dir.join("docs/a.md"), "y".repeat(40)).unwrap(); // 10
+    assert_eq!(pipeline::overhead::memory_tokens(&dir), 6 + 106 + 10);
+}
+
+#[test]
+fn memory_is_not_counted_as_overhead() {
+    let mut o = Overhead::default();
+    let mut c = call(&["Read"], 10_000, 1_000);
+    c["est"]["memory"] = 2_000.into();
+    o.add(&c);
+    assert_eq!(o.for_tools(&tools(&["Read"])).0, (7_000 * 110usize).div_ceil(100));
+}

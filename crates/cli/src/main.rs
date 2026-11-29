@@ -169,6 +169,10 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
         tel: Telemetry::new(&out).unwrap_or_else(|e| die(&e)),
         root: out.clone(),
         scope: String::new(),
+        // One tool per line (a list in settings.toml), since a pattern can hold spaces.
+        repo_tools: env::var("ISSUE2PR_REPO_TOOLS")
+            .map(|t| t.lines().map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect())
+            .unwrap_or_default(),
         out,
     }
 }
@@ -331,9 +335,20 @@ fn wiki_cmd(args: &[String]) {
     }
 }
 
+/// The folder name of the repository a `run` works on, which picks its `[repos.NAME]` settings.
+fn run_repo_name(args: &[String]) -> Option<String> {
+    if args.first().map(String::as_str) != Some("run") {
+        return None;
+    }
+    let dir = fs::canonicalize(parse_run(&args[1..]).repo).ok()?;
+    Some(dir.file_name()?.to_string_lossy().into_owned())
+}
+
 fn main() {
     if let Some(f) = Factory::locate(&repo_root()) {
-        match f.apply_settings() {
+        let raw: Vec<String> = env::args().skip(1).collect();
+        let repo = run_repo_name(&raw);
+        match f.apply_settings(repo.as_deref()) {
             Ok(set) if !set.is_empty() => eprintln!("issue2pr: settings from {}: {}", f.settings().display(), set.join(", ")),
             Ok(_) => {}
             Err(e) => die(&e),
@@ -483,7 +498,11 @@ impl Record<'_> {
         let cfg = self.cfg;
         let tests: bool = env_or("ISSUE2PR_OUTCOME_TESTS", 1u8) == 1;
         let limit = std::time::Duration::from_secs(env_or("ISSUE2PR_OUTCOME_TIMEOUT", 900));
-        let outcome = telemetry::outcome(&cfg.repo, self.base.as_deref(), tests, limit, &cfg.out);
+        // A repository whose tests need more than `cargo test` (a cross-compiled crate needs a
+        // host target and features) names its command, split at whitespace.
+        let test: Option<Vec<String>> =
+            env::var("ISSUE2PR_OUTCOME_TEST").ok().map(|c| c.split_whitespace().map(String::from).collect());
+        let outcome = telemetry::outcome(&cfg.repo, self.base.as_deref(), tests, test.as_deref(), limit, &cfg.out);
         let events = cfg.tel.events();
         let mut summary = telemetry::summarize(&events);
         // The folder's name is the run's name in the query log (ISSUE2PR_RUN).

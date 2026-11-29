@@ -85,7 +85,11 @@ pub fn report(root: &Path, last: usize, as_json: bool) -> String {
         } else {
             "-".into()
         };
-        let tests = if o["tests"]["passed"].is_u64() {
+        // `ran` is false when no test binary reported: the tests did not build (older runs
+        // have no `ran`, and counted such a run as 0/0).
+        let tests = if o["tests"]["ran"] == false || (o["tests"]["ok"] == false && o["tests"]["passed"] == 0 && o["tests"]["failed"] == 0) {
+            "no run".to_string()
+        } else if o["tests"]["passed"].is_u64() {
             format!("{}/{}", o["tests"]["passed"], o["tests"]["passed"].as_u64().unwrap_or(0) + o["tests"]["failed"].as_u64().unwrap_or(0))
         } else {
             "-".into()

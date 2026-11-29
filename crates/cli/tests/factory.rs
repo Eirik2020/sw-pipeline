@@ -117,3 +117,57 @@ fn an_unknown_setting_is_refused() {
     assert_eq!(code, 1);
     assert!(err.contains("`MODEL` is not an ISSUE2PR_* or SW_PIPELINE_* setting"), "{err}");
 }
+
+#[test]
+fn a_repository_table_wins_over_the_top_level_for_that_repository_only() {
+    let name = format!("issue2pr-factory-repo-{}", std::process::id());
+    let settings = format!(
+        "ISSUE2PR_STEP_TIMEOUT = 30\n[repos.\"{name}\"]\nISSUE2PR_STEP_TIMEOUT = 1\n[repos.other]\nISSUE2PR_STEP_TIMEOUT = 2\n"
+    );
+    let dir = factory("repo", &settings);
+    let (code, _, err) = run(&dir, &[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("did not finish within 1s"), "{err}");
+    // The environment still wins over both.
+    let (code, _, err) = run(&dir, &[("ISSUE2PR_STEP_TIMEOUT", "30")]);
+    assert_eq!(code, 0, "{err}");
+    // A value the server took from the file is not the environment's own, so the table wins.
+    let (code, _, err) =
+        run(&dir, &[("ISSUE2PR_STEP_TIMEOUT", "30"), ("SW_PIPELINE_FROM_SETTINGS", "ISSUE2PR_STEP_TIMEOUT")]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("did not finish within 1s"), "{err}");
+}
+
+#[test]
+fn a_repository_table_for_another_repository_does_not_apply() {
+    let dir = factory("other-repo", "[repos.other]\nISSUE2PR_STEP_TIMEOUT = 1\n");
+    let (code, out, err) = run(&dir, &[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "hello Ada");
+}
+
+#[test]
+fn a_bad_setting_in_any_repository_table_is_refused() {
+    let dir = factory("bad-repo", "[repos.other]\nMODEL = \"opus\"\n");
+    let (code, _, err) = run(&dir, &[]);
+    assert_eq!(code, 1);
+    assert!(err.contains("`repos.other.MODEL` is not an ISSUE2PR_* or SW_PIPELINE_* setting"), "{err}");
+}
+
+#[test]
+fn the_outcome_test_command_can_be_set_and_a_run_without_tests_says_so() {
+    let dir = factory("outcome", "");
+    let report = "echo 'test result: ok. 3 passed; 1 failed; 2 ignored; 0 measured'";
+    let (code, _, err) = run(&dir, &[("ISSUE2PR_OUTCOME_TEST", &format!("sh -c {}", "true"))]);
+    assert_eq!(code, 0, "{err}");
+    let tests = &run_json(&dir)["outcome"]["tests"];
+    assert_eq!(tests["ran"], false, "{tests}");
+    assert_eq!(tests["command"], "sh -c true", "{tests}");
+    assert!(err.contains("ran no tests"), "{err}");
+    std::fs::write(dir.join("report.sh"), report).unwrap();
+    std::fs::remove_dir_all(dir.join("runs")).unwrap();
+    let (code, _, err) = run(&dir, &[("ISSUE2PR_OUTCOME_TEST", "sh report.sh")]);
+    assert_eq!(code, 0, "{err}");
+    let tests = &run_json(&dir)["outcome"]["tests"];
+    assert_eq!((tests["ran"].clone(), tests["passed"].clone(), tests["failed"].clone()), (true.into(), 3.into(), 1.into()), "{tests}");
+}

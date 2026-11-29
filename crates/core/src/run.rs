@@ -50,6 +50,10 @@ pub struct Cfg {
     pub root: PathBuf,
     /// The subsystem path of this level ("" at the top), as `scope` in events.
     pub scope: String,
+    /// Tools added to every agent that can change files (has Edit or Write), from
+    /// `ISSUE2PR_REPO_TOOLS`: the target repository's own check commands, such as
+    /// `Bash(checks/run.sh:*)`, which the pipeline's services cannot know.
+    pub repo_tools: Vec<String>,
 }
 
 pub fn est_tokens(s: &str) -> usize {
@@ -61,6 +65,20 @@ fn log(msg: &str) {
 }
 
 impl Cfg {
+    /// An agent's tools: its services' tools, plus the repository's tools for an agent that
+    /// can change files.
+    pub fn tools_of(&self, p: &Pipeline, agent: &Block) -> Vec<String> {
+        let mut tools = p.tools_of(agent);
+        if tools.iter().any(|t| t == "Edit" || t == "Write") {
+            for t in &self.repo_tools {
+                if !tools.contains(t) {
+                    tools.push(t.clone());
+                }
+            }
+        }
+        tools
+    }
+
     fn fill(&self, s: &str) -> String {
         signature::fill(s, &self.inputs)
     }
@@ -73,6 +91,7 @@ impl Cfg {
     /// these tools and the agent's job section.
     fn input_budget(&self, tools: &[String], job: usize) -> Result<usize, String> {
         let (overhead, _) = self.overhead.for_tools(tools);
+        let overhead = overhead + crate::overhead::memory_tokens(&self.repo);
         self.start_limit.checked_sub(overhead + job).filter(|&b| b > 0).ok_or_else(|| {
             format!("ERROR: Claude's overhead (~{overhead}) and the job section (~{job}) fill the start limit {}", self.start_limit)
         })
@@ -144,7 +163,9 @@ fn agent(
     fs::write(cfg.file(&format!("{name}.stdin.md")), input).ok();
     let system_text = system.and_then(|s| fs::read_to_string(s).ok()).unwrap_or_default();
     let (overhead, overhead_source) = cfg.overhead.for_tools(tools);
-    let estimate = overhead + est_tokens(&system_text) + est_tokens(prompt) + est_tokens(input);
+    // The repository's CLAUDE.md files, which Claude Code loads on its own.
+    let memory = crate::overhead::memory_tokens(&cfg.repo);
+    let estimate = overhead + memory + est_tokens(&system_text) + est_tokens(prompt) + est_tokens(input);
     let mut cmd = Command::new("claude");
     // Claude Code's scratch files (under $TMPDIR/claude-<uid>/) stay in the run folder.
     let tmp = cfg.root.join("tmp");
@@ -188,6 +209,7 @@ fn agent(
             "system": est_tokens(&system_text),
             "prompt": est_tokens(prompt),
             "input": est_tokens(input),
+            "memory": memory,
             "total": estimate,
         },
         "stream": cfg.rel(&format!("{name}.jsonl")),
@@ -340,7 +362,7 @@ pub fn precheck(cfg: &Cfg, p: &Pipeline) -> Result<(), String> {
     for b in p.blocks.iter().filter(|b| b.kind == Kind::Agent) {
         let (system, prompt) = job_section(cfg, b)?;
         let job = est_tokens(&system) + est_tokens(&prompt);
-        let tools = p.tools_of(b);
+        let tools = cfg.tools_of(p, b);
         let (overhead, source) = cfg.overhead.for_tools(&tools);
         let input = cfg.input_budget(&tools, job)?;
         log(&format!(
@@ -687,7 +709,7 @@ fn run_agent(
             .iter()
             .map(|(k, from, v)| json!({ "port": k, "from": from, "tokens": est_tokens(v) }))
             .collect();
-        let over = match build_context(cfg, b, &p.tools_of(b), input, round)? {
+        let over = match build_context(cfg, b, &cfg.tools_of(p, b), input, round)? {
             Ok(ctx) => {
                 cfg.emit(
                     "context",
@@ -749,7 +771,7 @@ fn run_agent(
             &name,
             &feedback,
             "",
-            &p.tools_of(src),
+            &cfg.tools_of(p, src),
             Some(&system_path(cfg, src)),
             Some(&sessions[&src.id]),
         )?;
@@ -785,7 +807,7 @@ fn run_agent(
             est_tokens(&system_text),
             est_tokens(&ctx.prompt),
             est_tokens(&ctx.input),
-            cfg.overhead.for_tools(&p.tools_of(b)).0,
+            cfg.overhead.for_tools(&cfg.tools_of(p, b)).0,
             ctx.prompt,
             ctx.input
         ),
@@ -798,7 +820,7 @@ fn run_agent(
         &b.id,
         &ctx.prompt,
         &ctx.input,
-        &p.tools_of(b),
+        &cfg.tools_of(p, b),
         Some(&ctx.system),
         None,
     )?;
@@ -835,6 +857,7 @@ mod tests {
             tel: Telemetry::new(&dir).unwrap(),
             root: dir,
             scope: String::new(),
+            repo_tools: Vec::new(),
         }
     }
 
@@ -875,5 +898,40 @@ mod tests {
         // The run is named after the top-level folder, also inside a subsystem.
         cfg.out = cfg.root.join("inner");
         assert_eq!(step(&cfg, command, &[]), expected(&cfg.root.join("wiki").display().to_string()));
+    }
+
+    #[test]
+    fn repository_tools_go_to_agents_that_can_change_files_only() {
+        let toml = r#"
+[[block]]
+id = "reader"
+kind = "agent"
+ports = [{ name = "repo", dir = "out", type = "transaction" }]
+[[block]]
+id = "writer"
+kind = "agent"
+ports = [{ name = "repo", dir = "out", type = "transaction" }]
+[[block]]
+id = "read"
+kind = "service"
+tools = ["Read"]
+ports = [{ name = "requests", dir = "in", type = "transaction" }]
+[[block]]
+id = "write"
+kind = "service"
+tools = ["Edit", "Bash(cargo:*)"]
+ports = [{ name = "requests", dir = "in", type = "transaction" }]
+[[line]]
+from = "reader.repo"
+to = "read.requests"
+[[line]]
+from = "writer.repo"
+to = "write.requests"
+"#;
+        let p = Pipeline::from_toml(toml).unwrap();
+        let mut cfg = cfg("repo-tools");
+        cfg.repo_tools = vec!["Bash(checks/run.sh:*)".into(), "Bash(cargo:*)".into()];
+        assert_eq!(cfg.tools_of(&p, p.block("reader").unwrap()), vec!["Read"]);
+        assert_eq!(cfg.tools_of(&p, p.block("writer").unwrap()), vec!["Edit", "Bash(cargo:*)", "Bash(checks/run.sh:*)"]);
     }
 }

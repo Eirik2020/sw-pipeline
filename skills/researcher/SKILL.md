@@ -14,7 +14,7 @@ You find facts. You do not design the fix and you do not change files.
 - Follow the chain: where the behaviour is defined, who calls it, and what tests cover it.
 - Note the project's conventions that a change must follow (error handling, module layout, naming, test style).
 - Stop when the planner could act without opening more files. Breadth over depth on unrelated code.
-- You have read-only tools (Read, Grep, Glob), and `issue2pr wiki query` is the only shell command: do not run anything else. Find out how tests run by reading the project files (README, build manifest, CI config); do not try to run them.
+- You have read-only tools (Read, Grep, Glob), and `issue2pr wiki query` is the only shell command: do not run anything else, and run it alone, one query per Bash call, with no `;`, `&&`, `|`, `2>&1` or `$VAR` (they are refused). Find out how tests run by reading the project files (README, build manifest, CI config); do not try to run them.
 
 ## Citations
 - Every claim gets `path:line` or `path:N-M` plus a short snippet of the line(s) it rests on, as a bullet: ``- `path:line`: claim `snippet` ``. Cite the full range you relied on as `path:N-M`, so the next run gets the range. A wiki entry shown as `L7:` under `## path` is cited as `path:7`, and one shown as `L10-14:` as `path:10-14`. The snippet must still be code from the file.

@@ -92,7 +92,7 @@ impl Overhead {
             return;
         };
         let est = &ev["est"];
-        let text: u64 = ["system", "prompt", "input"].iter().filter_map(|k| est[*k].as_u64()).sum();
+        let text: u64 = ["system", "prompt", "input", "memory"].iter().filter_map(|k| est[*k].as_u64()).sum();
         let Some(real) = first.checked_sub(text).filter(|&r| r > 0) else { return };
         let tools: Vec<String> = tools.iter().filter_map(|t| t.as_str().map(String::from)).collect();
         self.measured.entry(key(&tools)).or_default().push(real as usize);
@@ -112,6 +112,41 @@ impl Overhead {
         let read_only = tool_names(tools).iter().all(|t| READ_ONLY.contains(&t.as_str()));
         (if read_only { READ_ONLY_DEFAULT } else { WRITE_DEFAULT }, Source::Default)
     }
+}
+
+/// The tokens of the repository's own memory files, which Claude Code loads into every
+/// agent's context: `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md` at the root, with
+/// the files they import (`@path`, up to five levels deep). They differ from repository to
+/// repository, so they are estimated apart from the overhead, which is learned across them.
+pub fn memory_tokens(repo: &Path) -> usize {
+    fn add(path: &Path, depth: usize, seen: &mut Vec<std::path::PathBuf>, total: &mut usize) {
+        let Ok(path) = path.canonicalize() else { return };
+        if depth > 5 || seen.contains(&path) {
+            return;
+        }
+        let Ok(text) = fs::read_to_string(&path) else { return };
+        seen.push(path.clone());
+        *total += text.chars().count().div_ceil(4);
+        let dir = path.parent().unwrap_or(Path::new("."));
+        for word in text.split_whitespace() {
+            let Some(target) = word.strip_prefix('@').filter(|t| !t.is_empty()) else { continue };
+            let target = match target.strip_prefix("~/") {
+                Some(rest) => match std::env::var_os("HOME") {
+                    Some(home) => Path::new(&home).join(rest),
+                    None => continue,
+                },
+                None => dir.join(target),
+            };
+            if target.is_file() {
+                add(&target, depth + 1, seen, total);
+            }
+        }
+    }
+    let (mut seen, mut total) = (Vec::new(), 0);
+    for name in ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"] {
+        add(&repo.join(name), 0, &mut seen, &mut total);
+    }
+    total
 }
 
 impl Overhead {
