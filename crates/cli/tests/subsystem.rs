@@ -160,7 +160,7 @@ fn cli(dir: &Path, args: &[&str]) -> (i32, String, String) {
 fn a_pipeline_runs_as_a_block_with_its_starts_as_inputs_and_passes_as_outputs() {
     let dir = setup("flow", INNER);
     let repo = dir.join("repo");
-    let (code, stdout, stderr) = cli(&dir, &["run", "7", repo.to_str().unwrap()]);
+    let (code, stdout, stderr) = cli(&dir, &["run", "--repo", repo.to_str().unwrap(), "issue #7"]);
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(stdout.trim(), "#7 then ISSUE");
     assert!(stderr.contains("[joiner] entering subsystem inner/inner.toml"), "{stderr}");
@@ -170,7 +170,7 @@ fn a_pipeline_runs_as_a_block_with_its_starts_as_inputs_and_passes_as_outputs() 
 fn a_failure_inside_goes_down_the_subsystems_fail_line() {
     let dir = setup("err", INNER);
     let repo = dir.join("repo");
-    let (code, _, stderr) = cli(&dir, &["run", "13", repo.to_str().unwrap()]);
+    let (code, _, stderr) = cli(&dir, &["run", "--repo", repo.to_str().unwrap(), "issue #13"]);
     assert_eq!(code, 1);
     assert!(
         stderr.contains("FAIL at joiner -> fail: join -> fail: unlucky issue #13"),

@@ -272,7 +272,7 @@ pub struct Env<'a> {
     /// The folder the function runs in.
     pub cwd: &'a Path,
     /// Extra environment variables for the function.
-    pub vars: &'a [(&'a str, String)],
+    pub vars: &'a [(String, String)],
 }
 
 fn harness(file: &Path, sig: &Signature) -> String {

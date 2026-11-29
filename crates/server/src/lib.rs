@@ -21,7 +21,8 @@
 //!   POST /api/library/NAME/insert {"file", "taken"}: a copy for that pipeline, with fresh ids and
 //!                                 its own code files written next to it
 //!   DELETE /api/library/NAME      remove it
-//!   POST /api/runs                start a run: {"issue": 7, "repo": "/path", "file": "PATH"}
+//!   POST /api/runs                start a run: {"inputs": {"issue": "7"}, "repo": "/path", "file": "PATH"},
+//!                                 with a value for each input (start block) of the pipeline
 //!
 //! PATH is a `.toml` file anywhere on this machine: absolute, or relative to the folder of the
 //! startup file. Without it, the startup file is used. The server only answers requests addressed
@@ -37,7 +38,7 @@ use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
-use pipeline::{chart, function, package, subsystem, validate, Kind, Pipeline, Port};
+use pipeline::{chart, function, package, signature, subsystem, validate, Kind, Pipeline, Port};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -124,7 +125,9 @@ struct Checked {
 
 #[derive(Deserialize)]
 struct RunRequest {
-    issue: u64,
+    /// A value for each input of the pipeline, by start block id.
+    #[serde(default)]
+    inputs: std::collections::BTreeMap<String, String>,
     repo: String,
     file: Option<String>,
 }
@@ -639,14 +642,18 @@ async fn start_run(
     Json(req): Json<RunRequest>,
 ) -> Result<Json<Started>, ApiError> {
     let file = resolve(&app, &req.file)?;
-    let errors = check(&load(&file)?, Some(&file));
+    let p = load(&file)?;
+    let errors = check(&p, Some(&file));
     if !errors.is_empty() {
         return Err(bad(format!("pipeline is not valid: {}", errors.join("; "))));
     }
+    let named: Vec<(String, String)> = req.inputs.clone().into_iter().collect();
+    signature::bind(&p, &[], &named).map_err(bad)?;
     let mut child = Command::new(cli_binary())
         .arg("--pipeline")
         .arg(&file)
-        .args(["run", &req.issue.to_string(), &req.repo])
+        .args(["run", "--repo", &req.repo])
+        .args(named.iter().map(|(k, v)| format!("--{k}={v}")))
         .env("ISSUE2PR_SKILLS", &app.skills)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

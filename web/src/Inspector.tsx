@@ -106,7 +106,7 @@ export function Inspector({
 
       {b.kind === "step" && (
         <>
-          <label htmlFor="block-command">Command (space separated, {"{n}"} and {"{branch}"} are filled in)</label>
+          <label htmlFor="block-command">Command (space separated; {"{name}"} is filled in with the pipeline input of that name)</label>
           <input
             id="block-command"
             value={(b.command ?? []).join(" ")}

@@ -93,7 +93,7 @@ def run(text: str) -> Out:
     first, _, rest = text.partition(" ")
     if not rest:
         raise Exception("nothing to split")
-    return Out(first=first, rest=rest + " in " + os.environ["ISSUE2PR_BRANCH"])
+    return Out(first=first, rest=rest + " in " + os.environ["PIPELINE_INPUT_START"])
 "#;
 
 const JOIN: &str = r#"
@@ -144,7 +144,7 @@ fn cli(dir: &Path, args: &[&str]) -> Res {
 
 fn run(dir: &Path, issue: &str) -> Res {
     let repo = dir.join("repo");
-    cli(dir, &["run", issue, repo.to_str().unwrap()])
+    cli(dir, &["run", "--repo", repo.to_str().unwrap(), &format!("issue #{issue}")])
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn python_and_rust_blocks_pass_values_to_each_other() {
     let dir = setup("flow", SHOUT);
     let r = run(&dir, "7");
     assert_eq!(r.code, 0, "{}", r.stderr);
-    assert_eq!(r.stdout.trim(), "#7 IN ISSUE-7 THEN ISSUE");
+    assert_eq!(r.stdout.trim(), "#7 IN ISSUE #7 THEN ISSUE");
     assert!(!dir.join("flow/functions/__pycache__").exists(), "running leaves no bytecode next to the code");
 }
 

@@ -272,11 +272,15 @@ function check(ok, what) {
   check(other.status() === 400, "the server only reads and writes .toml files");
 
   await page.click(".react-flow__pane", { position: { x: 30, y: 30 } });
-  await page.fill("#run-issue", "7");
+  const runInputs = await page.locator("[id^=run-in-]").evaluateAll((els) => els.map((e) => e.id));
+  check(runInputs.join(",") === "run-in-issue", "the run form asks for each input of the pipeline (its start blocks)");
+  await page.fill("#run-in-issue", "7");
   await page.fill("#run-repo", process.env.SMOKE_REPO || ".");
   await page.click("#run-button");
   await page.waitForSelector("text=— run passed —", { timeout: 20000 });
-  check((await page.locator(".log").innerText()).includes("https://github.com/x/y/pull/1"), "a run streams its log and passes");
+  const runLog = await page.locator(".log").innerText();
+  check(runLog.includes("https://github.com/x/y/pull/1"), "a run streams its log and passes");
+  check(runLog.includes('issue="7"'), "the run is called with the named input");
 
   if (shot) {
     await page.screenshot({ path: shot });

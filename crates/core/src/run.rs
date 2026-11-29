@@ -1,4 +1,5 @@
 use crate::function;
+use crate::signature;
 use crate::subsystem;
 use crate::model::{Block, Dir, Kind, Pipeline, PortType};
 use crate::validate::{order, validate};
@@ -26,8 +27,8 @@ pub struct Cfg {
     pub base: PathBuf,
     /// Where compiled function blocks are kept between runs.
     pub cache: PathBuf,
-    pub issue: u64,
-    pub branch: String,
+    /// The pipeline's inputs by name (start block id). They fill `{name}` placeholders.
+    pub inputs: HashMap<String, String>,
 }
 
 pub fn est_tokens(s: &str) -> usize {
@@ -40,8 +41,7 @@ fn log(msg: &str) {
 
 impl Cfg {
     fn fill(&self, s: &str) -> String {
-        s.replace("{branch}", &self.branch)
-            .replace("{n}", &self.issue.to_string())
+        signature::fill(s, &self.inputs)
     }
 
     fn skill_path(&self, skill: &str) -> PathBuf {
@@ -219,26 +219,26 @@ fn context_inputs(b: &Block) -> impl Iterator<Item = &str> {
     b.ports_of(Dir::In, PortType::Context).map(|port| port.name.as_str())
 }
 
-/// Runs the pipeline. Ok(pass output) or Err(message delivered to the fail block).
-pub fn run(cfg: &Cfg, p: &Pipeline) -> Result<String, String> {
+/// Runs the pipeline with `cfg.inputs` as its inputs. Ok(what reached each pass block, by pass
+/// block id) or Err(message delivered to the fail block).
+pub fn run(cfg: &Cfg, p: &Pipeline) -> Result<Vec<(String, String)>, String> {
     let mut errs = validate(p);
     errs.extend(subsystem::check_files(p, Some(&cfg.base)));
     if !errs.is_empty() {
         return Err(format!("pipeline is not valid:\n  {}", errs.join("\n  ")));
     }
-    let inputs: HashMap<String, String> = p
-        .blocks
-        .iter()
-        .filter(|b| b.kind == Kind::Start)
-        .map(|b| (b.id.clone(), format!("issue #{}", cfg.issue)))
-        .collect();
-    let outputs = run_graph(cfg, p, &inputs)?;
-    Ok(outputs.into_iter().map(|(_, v)| v).collect::<Vec<_>>().join("\n"))
+    let (ins, outs) = signature::of(p);
+    if let Some(missing) = ins.iter().find(|i| !cfg.inputs.contains_key(*i)) {
+        return Err(format!("missing input `{missing}`"));
+    }
+    let mut outputs = run_graph(cfg, p)?;
+    outputs.sort_by_key(|(id, _)| outs.iter().position(|o| o == id));
+    Ok(outputs)
 }
 
-/// Runs a validated pipeline. `inputs` is what each start block hands on, by start block id.
+/// Runs a validated pipeline. Each start block hands on `cfg.inputs` of its id.
 /// Returns what reached each pass block, by pass block id, in pipeline order.
-fn run_graph(cfg: &Cfg, p: &Pipeline, inputs: &HashMap<String, String>) -> Result<Vec<(String, String)>, String> {
+fn run_graph(cfg: &Cfg, p: &Pipeline) -> Result<Vec<(String, String)>, String> {
     precheck(cfg, p)?;
     let order = order(p)?;
 
@@ -267,7 +267,7 @@ fn run_graph(cfg: &Cfg, p: &Pipeline, inputs: &HashMap<String, String>) -> Resul
                 .collect()
         };
         let result: Result<Vec<(String, String)>, String> = match b.kind {
-            Kind::Start => Ok(single(inputs.get(&b.id).cloned().unwrap_or_default())),
+            Kind::Start => Ok(single(cfg.inputs.get(&b.id).cloned().unwrap_or_default())),
             Kind::Pass => {
                 let port = context_inputs(b).next().expect("validated");
                 passed.push((b.id.clone(), input_of(&values, b, port)));
@@ -278,10 +278,7 @@ fn run_graph(cfg: &Cfg, p: &Pipeline, inputs: &HashMap<String, String>) -> Resul
             Kind::Agent => run_agent(cfg, p, b, &mut values, &mut sessions).map(single),
             Kind::Function => {
                 log(&format!("[{}] running function {}", b.id, b.source));
-                let vars = [
-                    ("ISSUE2PR_ISSUE", cfg.issue.to_string()),
-                    ("ISSUE2PR_BRANCH", cfg.branch.clone()),
-                ];
+                let vars = input_vars(cfg);
                 let env = function::Env {
                     cache: &cfg.cache,
                     work: &cfg.out.join(format!("{}-io", b.id)),
@@ -324,10 +321,23 @@ fn run_subsystem(cfg: &Cfg, b: &Block, inputs: Vec<(String, String)>) -> Result<
     let mut inner_cfg = cfg.clone();
     inner_cfg.base = subsystem::base_of(&file);
     inner_cfg.out = cfg.out.join(&b.id);
+    inner_cfg.inputs = inputs.into_iter().collect();
     fs::create_dir_all(&inner_cfg.out).map_err(|e| format!("out dir: {e}"))?;
-    let outputs = run_graph(&inner_cfg, &inner, &inputs.into_iter().collect())?;
+    let outputs = run_graph(&inner_cfg, &inner)?;
     log(&format!("[{}] leaving subsystem {}", b.id, b.source));
     Ok(outputs)
+}
+
+/// The pipeline's inputs as environment variables for function blocks: input `issue` is
+/// `PIPELINE_INPUT_ISSUE`, and `-` in a name becomes `_`.
+fn input_vars(cfg: &Cfg) -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = cfg
+        .inputs
+        .iter()
+        .map(|(k, v)| (format!("PIPELINE_INPUT_{}", k.to_uppercase().replace('-', "_")), v.clone()))
+        .collect();
+    vars.sort();
+    vars
 }
 
 fn run_step(cfg: &Cfg, b: &Block) -> Result<String, String> {
