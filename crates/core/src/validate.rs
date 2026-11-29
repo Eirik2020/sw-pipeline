@@ -22,8 +22,8 @@ pub fn validate(p: &Pipeline) -> Vec<String> {
     }
 
     let count = |k: Kind| p.blocks.iter().filter(|b| b.kind == k).count();
-    if count(Kind::Start) != 1 {
-        errs.push(format!("a pipeline needs exactly one start block, found {}", count(Kind::Start)));
+    if count(Kind::Start) == 0 {
+        errs.push("a pipeline needs a start block".into());
     }
     if count(Kind::Pass) == 0 {
         errs.push("a pipeline needs a pass block".into());
@@ -59,6 +59,17 @@ pub fn validate(p: &Pipeline) -> Vec<String> {
             }
             Kind::Function => {
                 need(&mut errs, !b.source.trim().is_empty(), "needs a code file");
+                need(&mut errs, has(Dir::In, PortType::Context) >= 1, "needs a context input");
+                need(&mut errs, has(Dir::Out, PortType::Context) >= 1, "needs a context output");
+                need(&mut errs, has(Dir::Out, PortType::Error) == 1, "needs one fail output");
+                need(
+                    &mut errs,
+                    has(Dir::In, PortType::Transaction) + has(Dir::Out, PortType::Transaction) == 0,
+                    "takes no transaction ports",
+                );
+            }
+            Kind::Subsystem => {
+                need(&mut errs, !b.source.trim().is_empty(), "needs an inner pipeline file");
                 need(&mut errs, has(Dir::In, PortType::Context) >= 1, "needs a context input");
                 need(&mut errs, has(Dir::Out, PortType::Context) >= 1, "needs a context output");
                 need(&mut errs, has(Dir::Out, PortType::Error) == 1, "needs one fail output");
@@ -120,6 +131,8 @@ pub fn validate(p: &Pipeline) -> Vec<String> {
                 (Dir::In, PortType::Context) if ins != 1 => {
                     errs.push(format!("{at}: context input needs exactly one line, found {ins}"))
                 }
+                // A fail block with nothing wired to it is fine: nothing in the pipeline can fail.
+                (Dir::In, PortType::Error) if b.kind == Kind::Fail => {}
                 (Dir::In, _) if ins == 0 => errs.push(format!("{at}: input is not wired")),
                 _ => {}
             }
@@ -157,12 +170,15 @@ pub fn order(p: &Pipeline) -> Result<Vec<String>, String> {
             next.entry(fb).or_default().push(tb);
         }
     }
-    let start = p
+    let mut ready: Vec<&str> = p
         .blocks
         .iter()
-        .find(|b| b.kind == Kind::Start)
-        .ok_or("no start block")?;
-    let mut ready = vec![start.id.as_str()];
+        .filter(|b| b.kind == Kind::Start)
+        .map(|b| b.id.as_str())
+        .collect();
+    if ready.is_empty() {
+        return Err("no start block".into());
+    }
     let mut out = Vec::new();
     while let Some(b) = ready.pop() {
         out.push(b.to_string());

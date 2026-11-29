@@ -32,7 +32,7 @@ fn needs_start_pass_and_fail() {
     let mut p = shipped();
     p.blocks.retain(|b| !matches!(b.id.as_str(), "start" | "pass" | "fail"));
     let errs = validate(&p);
-    assert!(has(&errs, "exactly one start block"));
+    assert!(has(&errs, "needs a start block"));
     assert!(has(&errs, "needs a pass block"));
     assert!(has(&errs, "needs a fail block"));
 }

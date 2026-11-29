@@ -21,7 +21,7 @@ See [docs/design.md](docs/design.md) for the decisions behind it.
 
 ## Model
 
-- **Blocks:** `start`, `step` (a command), `agent` (job role + skills), `function` (Rust code), `service` (grants tools), `pass`, `fail`.
+- **Blocks:** `start`, `step` (a command), `agent` (job role + skills), `function` (Rust code), `subsystem` (another pipeline), `service` (grants tools), `pass`, `fail`.
 - **Ports:** name + direction (`in`/`out`) + type: `context` (data), `error` (failure) or `transaction` (request/response).
 - **Lines** run from an `out` port to an `in` port of the same type.
 - **An agent's tools** are exactly the tools of the services its transaction ports are wired to.
@@ -49,6 +49,16 @@ pub fn run(issue: &str, research: &str) -> Result<Out, String> {
 - In the editor, "Edit in VS Code" opens the file (it runs `code`, or the command in `SW_PIPELINE_EDITOR`), and "Update ports from code" sets the block's ports from the signature. A pipeline whose ports do not match the code is not valid.
 - The file is compiled with `rustc` on first use and again when it changes, so `rustc` must be on the `PATH` where the pipeline runs. Only the standard library is available.
 - The function runs in the target repository's folder, with `ISSUE2PR_ISSUE` and `ISSUE2PR_BRANCH` in its environment.
+
+## Subsystems
+
+A subsystem block runs another pipeline as one block, like a subsystem in Simulink. Its inner pipeline is a file next to the outer one (by default `subsystems/<block>.toml`), created when the block is added:
+
+- Each `start` block inside is an input of the subsystem, named after the start block. Each `pass` block inside is an output.
+- A failure anywhere inside sends the message out of the subsystem's `fail` port.
+- Double-click the block (or "Open subsystem") to edit the inner pipeline. A trail above the canvas leads back up. Going in or out saves the pipeline you leave.
+- If the inner start or pass blocks change, the outer pipeline shows a mismatch, and "Update ports from pipeline" fixes the block's ports.
+- Saving a subsystem to the library copies its inner pipeline, and any code it uses, into the package.
 
 ## Use
 

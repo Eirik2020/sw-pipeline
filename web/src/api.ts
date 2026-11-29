@@ -80,6 +80,16 @@ export const api = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ action, file, source, id }),
     }).then((r) => json<FunctionInfo>(r)),
+  /** A subsystem's inner pipeline: where it is, the ports its start and pass blocks ask for. */
+  sub: (file: string, source: string) =>
+    fetch(`/api/subsystem${q(file)}&source=${encodeURIComponent(source)}`).then((r) => json<FunctionInfo>(r)),
+  /** Creates the inner pipeline from a starting template if it is missing. */
+  subCreate: (file: string, source: string) =>
+    fetch("/api/subsystem", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "create", file, source }),
+    }).then((r) => json<FunctionInfo>(r)),
   skills: () => fetch("/api/skills").then((r) => json<string[]>(r)),
   run: (file: string, issue: number, repo: string) =>
     fetch("/api/runs", {

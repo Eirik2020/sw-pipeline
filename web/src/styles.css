@@ -208,3 +208,11 @@ table.ports td { padding: 3px 4px; border-bottom: 1px solid #e2e2e2; }
 .tool-icon.mini.kind-function::after { content: "fn"; display: block; font: italic 11px/18px var(--mono); text-align: center; }
 .fn-actions { margin-top: 6px; flex-wrap: wrap; }
 .note { margin: 6px 0 0; }
+.kind-subsystem { border: 3px double var(--ink); }
+.tool-icon.mini.kind-subsystem { border: 3px double var(--ink); }
+.trail {
+  position: absolute; left: 8px; top: 8px; z-index: 5; display: flex; align-items: center; gap: 4px;
+  background: #fff; border: 1px solid var(--rule); padding: 3px 8px; font-size: 12px;
+}
+.trail .crumb { border: 0; background: none; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; }
+.trail .sep { color: var(--muted); margin: 0 4px; }

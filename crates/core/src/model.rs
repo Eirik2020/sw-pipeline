@@ -15,6 +15,7 @@ pub enum Kind {
     Step,
     Agent,
     Function,
+    Subsystem,
     Service,
     Pass,
     Fail,
@@ -55,7 +56,8 @@ pub struct Block {
     pub command: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
-    /// Function blocks: the Rust file with the block's code, relative to the pipeline file.
+    /// Function blocks: the Rust file with the block's code. Subsystem blocks: the inner pipeline's
+    /// file. Relative to the pipeline file's folder.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
     #[serde(default)]
@@ -151,6 +153,7 @@ impl std::fmt::Display for Kind {
             Kind::Step => "step",
             Kind::Agent => "agent",
             Kind::Function => "function",
+            Kind::Subsystem => "subsystem",
             Kind::Service => "service",
             Kind::Pass => "pass",
             Kind::Fail => "fail",

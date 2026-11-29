@@ -4,7 +4,9 @@
 pub mod chart;
 pub mod function;
 pub mod model;
+pub mod package;
 pub mod run;
+pub mod subsystem;
 pub mod validate;
 
 pub use model::{Block, Dir, Kind, Line, Pipeline, Port, PortType};
