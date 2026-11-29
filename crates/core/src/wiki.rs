@@ -7,8 +7,9 @@
 
 use crate::{process, telemetry};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -46,7 +47,7 @@ pub struct Entry {
     pub lines: usize,
     /// The code fragments the claim rests on, one per line.
     pub snippet: String,
-    /// What is said about the code.
+    /// What is said about the code, without the code it cites.
     pub claim: String,
     /// The commit that was checked out when the entry was added.
     pub commit: String,
@@ -74,7 +75,8 @@ pub struct AddReport {
     pub found: usize,
     /// New entries.
     pub added: usize,
-    /// Entries that replaced one with the same path and snippet.
+    /// Entries that replaced one with the same path and either the same snippet or the same
+    /// current line.
     pub replaced: usize,
     /// Bullets that do not match the code, and were not kept.
     pub rejected: usize,
@@ -85,7 +87,8 @@ pub struct AddReport {
 pub struct PruneReport {
     /// Stale entries removed.
     pub removed: usize,
-    /// Entries dropped because another has the same path and snippet.
+    /// Entries dropped because a newer one has the same path and either the same snippet or the
+    /// same current line.
     pub merged: usize,
 }
 
@@ -250,7 +253,8 @@ fn unescape(s: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// The cited bullets of a report that have at least one code fragment.
+/// The cited bullets of a report that have at least one code fragment, each claim without the
+/// code it cites.
 pub fn parse(text: &str) -> Vec<Cited> {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
@@ -270,7 +274,8 @@ pub fn parse(text: &str) -> Vec<Cited> {
         drop_weak(&mut fragments);
         if !fragments.is_empty() {
             let snippet = fragments.join("\n");
-            found.push(Cited { path: path.into(), line: number, lines: length, snippet, claim: claim.into() });
+            let claim = strip_code(claim, &snippet);
+            found.push(Cited { path: path.into(), line: number, lines: length, snippet, claim });
         }
     }
     found
@@ -330,26 +335,64 @@ fn closing(s: &str, ticks: usize) -> Option<usize> {
 
 /// The backticked pieces of a line.
 fn spans(line: &str) -> Vec<&str> {
+    located(line).into_iter().map(|(_, span)| span).collect()
+}
+
+/// The backticked pieces of a line, each with the range its span covers, backticks included.
+fn located(line: &str) -> Vec<(Range<usize>, &str)> {
     let mut found = Vec::new();
     let mut rest = line;
     while let Some(open) = rest.find('`') {
         let ticks = backticks(&rest[open..]);
+        let start = line.len() - rest.len() + open;
         rest = &rest[open + ticks..];
         let Some(close) = closing(rest, ticks) else { continue };
         let mut span = &rest[..close];
         if ticks > 1 {
             span = span.strip_prefix(' ').and_then(|s| s.strip_suffix(' ')).unwrap_or(span);
         }
-        if !span.trim().is_empty() {
-            found.push(span);
-        }
         rest = &rest[close + ticks..];
+        if !span.trim().is_empty() {
+            found.push((start..line.len() - rest.len(), span));
+        }
     }
     found
 }
 
 fn collapse(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `claim` without the code it cites: each backticked span that repeats a fragment of `snippet`,
+/// whitespace aside, is removed. Weak fragments stay, as they are prose. A ` / `, `...` or `…`
+/// between two removed spans goes with them, and the result is trimmed. The claim is kept as it
+/// is when nothing is removed, or when only separators would be left.
+fn strip_code(claim: &str, snippet: &str) -> String {
+    let cited: HashSet<String> = snippet.split('\n').filter(|f| !is_weak(f)).map(collapse).collect();
+    let mut removed: Vec<Range<usize>> = Vec::new();
+    for (range, span) in located(claim) {
+        if !cited.contains(&collapse(span)) {
+            continue;
+        }
+        match removed.last_mut() {
+            Some(last) if matches!(claim[last.end..range.start].trim(), "" | "/" | "..." | "…") => last.end = range.end,
+            _ => removed.push(range),
+        }
+    }
+    if removed.is_empty() {
+        return claim.to_string();
+    }
+    let mut left = String::with_capacity(claim.len());
+    let mut from = 0;
+    for range in removed {
+        left.push_str(&claim[from..range.start]);
+        from = range.end;
+    }
+    left.push_str(&claim[from..]);
+    if left.chars().all(|c| c.is_whitespace() || matches!(c, '/' | '.' | '…')) {
+        return claim.to_string();
+    }
+    left.trim().to_string()
 }
 
 /// A single token with at most one punctuation character besides `_` and `:`.
@@ -439,20 +482,37 @@ fn root_and_head(dir: &Path) -> Result<(PathBuf, String), String> {
     Ok((root, head))
 }
 
+/// The locations already taken: by path and snippet, and by path and current line.
+#[derive(Default)]
+struct Taken {
+    snippets: HashSet<(String, String)>,
+    lines: HashSet<(String, usize)>,
+}
+
+impl Taken {
+    /// Takes the location of `entry`, unless it is taken already. A stale entry has no `line`.
+    fn take(&mut self, entry: &Entry, line: Option<usize>) -> bool {
+        let snippet = (entry.path.clone(), entry.snippet.clone());
+        let line = line.map(|line| (entry.path.clone(), line));
+        if self.snippets.contains(&snippet) || line.as_ref().is_some_and(|l| self.lines.contains(l)) {
+            return false;
+        }
+        self.snippets.insert(snippet);
+        self.lines.extend(line);
+        true
+    }
+}
+
 /// Keeps the cited facts of `report` that match the code of the repository `repo` is in. A fact
-/// with the same path and snippet as an entry replaces it, and of several such facts in a report
-/// the last one wins.
+/// replaces the entries with the same path and either the same snippet or the same current line,
+/// and of several such facts in a report the last one wins.
 pub fn add(wiki: &Path, repo: &Path, report: &str, block: &str, run: &str) -> Result<AddReport, String> {
     // Read first, so that a malformed file fails here and is never overwritten.
     let mut entries = read(wiki)?;
     let (root, head) = root_and_head(repo)?;
-    let mut cited = parse(report);
+    let cited = parse(report);
     let mut done = AddReport { found: cited.len(), added: 0, replaced: 0, rejected: 0 };
-    // Keep the last bullet of each location, in the order of the report.
-    let mut seen = HashSet::new();
-    cited.reverse();
-    cited.retain(|c| seen.insert((c.path.clone(), c.snippet.clone())));
-    cited.reverse();
+    let mut valid = Vec::with_capacity(cited.len());
     for c in cited {
         let mut entry = Entry {
             path: c.path,
@@ -470,8 +530,19 @@ pub fn add(wiki: &Path, repo: &Path, report: &str, block: &str, run: &str) -> Re
             continue;
         };
         entry.line = line;
+        valid.push(entry);
+    }
+    // Keep the last bullet of each location, in the order of the report.
+    let mut taken = Taken::default();
+    valid.reverse();
+    valid.retain(|e| taken.take(e, Some(e.line)));
+    valid.reverse();
+    for entry in valid {
         // An older file may hold the location more than once: all of those go.
-        let same = |e: &Entry| e.path == entry.path && e.snippet == entry.snippet;
+        let same = |e: &Entry| {
+            e.path == entry.path
+                && (e.snippet == entry.snippet || check(&root, e) == Status::Valid { line: entry.line })
+        };
         let at = entries.iter().position(same);
         entries.retain(|e| !same(e));
         match at {
@@ -491,19 +562,17 @@ pub fn add(wiki: &Path, repo: &Path, report: &str, block: &str, run: &str) -> Re
     Ok(done)
 }
 
-/// Cleans the store: drops the weak fragments that stand next to others, merges the entries that
-/// share path and snippet (the newest wins), and removes the stale entries whose commit is in the
-/// HEAD of the repository `repo` is in. A stale entry from a commit HEAD does not contain, such
-/// as an unmerged branch, is kept: its code may still arrive.
+/// Cleans the store: drops the weak fragments that stand next to others, strips from each claim
+/// the code it cites, merges the entries that share path and either snippet or current line (the
+/// newest wins; a stale entry has no current line), and removes the stale entries whose commit is
+/// in the HEAD of the repository `repo` is in. A stale entry from a commit HEAD does not contain,
+/// such as an unmerged branch, is kept: its code may still arrive.
 pub fn prune(wiki: &Path, repo: &Path) -> Result<PruneReport, String> {
-    let entries = read(wiki)?;
+    let mut entries = read(wiki)?;
     let (root, head) = root_and_head(repo)?;
-    let (mut rewritten, mut merged) = (false, 0);
-    // Where each location is in `unique`.
-    let mut places: HashMap<(String, String), usize> = HashMap::new();
-    let mut unique: Vec<Entry> = Vec::with_capacity(entries.len());
+    let mut rewritten = false;
     // Cleaned before the check, so that a vanished weak fragment does not make an entry stale.
-    for mut entry in entries {
+    for entry in &mut entries {
         let mut fragments: Vec<&str> = entry.snippet.split('\n').collect();
         drop_weak(&mut fragments);
         let snippet = fragments.join("\n");
@@ -511,24 +580,33 @@ pub fn prune(wiki: &Path, repo: &Path) -> Result<PruneReport, String> {
             entry.snippet = snippet;
             rewritten = true;
         }
-        match places.entry((entry.path.clone(), entry.snippet.clone())) {
-            std::collections::hash_map::Entry::Occupied(at) => {
-                let slot = &mut unique[*at.get()];
-                if entry.added >= slot.added {
-                    *slot = entry;
-                }
-                merged += 1;
-            }
-            std::collections::hash_map::Entry::Vacant(free) => {
-                free.insert(unique.len());
-                unique.push(entry);
-            }
+        let claim = strip_code(&entry.claim, &entry.snippet);
+        if claim != entry.claim {
+            entry.claim = claim;
+            rewritten = true;
         }
     }
+    let status: Vec<Status> = entries.iter().map(|e| check(&root, e)).collect();
+    // The newest entry takes its location first; of two as new, the later row.
+    let mut newest: Vec<usize> = (0..entries.len()).collect();
+    newest.sort_by_key(|&i| std::cmp::Reverse((entries[i].added, i)));
+    let mut taken = Taken::default();
+    let mut wins = vec![false; entries.len()];
+    for i in newest {
+        let line = match status[i] {
+            Status::Valid { line } => Some(line),
+            Status::Stale => None,
+        };
+        wins[i] = taken.take(&entries[i], line);
+    }
+    let total = entries.len();
+    let unique: Vec<(Entry, Status)> =
+        entries.into_iter().zip(status).zip(wins).filter_map(|(pair, wins)| wins.then_some(pair)).collect();
     let before = unique.len();
+    let merged = total - before;
     let mut kept = Vec::with_capacity(before);
-    for entry in unique {
-        let remove = check(&root, &entry) == Status::Stale
+    for (entry, status) in unique {
+        let remove = status == Status::Stale
             && !entry.commit.is_empty()
             && !entry.commit.starts_with('-')
             && git(&root, &["merge-base", "--is-ancestor", &entry.commit, &head])?.status.success();
@@ -837,6 +915,51 @@ mod tests {
         let entries = read(&wiki).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].claim, "four");
+    }
+
+    #[test]
+    fn one_entry_per_line() {
+        let (repo, wiki) = (folder("line-repo"), folder("line-wiki"));
+        run_git(&repo, &["init", "-q"]);
+        commit(&repo, "a.rs", "fn a() { one(); }\n");
+        let report = "- `a.rs:1`: first\n  `fn a()`\n- `a.rs:1`: second\n  `one();`\n";
+        let done = add(&wiki, &repo, report, "research", "run-1").unwrap();
+        assert_eq!(done, AddReport { found: 2, added: 1, replaced: 0, rejected: 0 });
+        let stored = || read(&wiki).unwrap().into_iter().map(|e| (e.claim, e.snippet)).collect::<Vec<_>>();
+        assert_eq!(stored(), [("second".to_string(), "one();".to_string())]);
+        // A stored entry is replaced by its line, whatever code it cites.
+        let done = add(&wiki, &repo, "- `a.rs:1`: third\n  `a() { one()`\n", "research", "run-2").unwrap();
+        assert_eq!(done, AddReport { found: 1, added: 0, replaced: 1, rejected: 0 });
+        assert_eq!(stored(), [("third".to_string(), "a() { one()".to_string())]);
+    }
+
+    #[test]
+    fn claims_lose_the_code_they_cite() {
+        let claim = |bullet: &str| parse(bullet)[0].claim.clone();
+        let usage = "- `README.md:29`: the usage text describes prune. `issue2pr wiki prune remove stale wiki entries whose commit is in HEAD`";
+        assert_eq!(claim(usage), "the usage text describes prune.");
+        assert_eq!(claim("- `a.rs:1`: `a()` / `b()`"), "`a()` / `b()`");
+        for separator in [" ", " / ", " ... ", " … "] {
+            assert_eq!(claim(&format!("- `a.rs:1`: calls `a()`{separator}`b()`")), "calls", "{separator}");
+        }
+        // A weak span stays, and so does the separator next to it.
+        assert_eq!(claim("- `a.rs:1`: `a()` / `prune` calls"), "/ `prune` calls");
+        // Whitespace does not count, and code the snippet lacks stays.
+        assert_eq!(claim("- `a.rs:1`: runs `fn  a()` before `b()`\n  `fn a()`"), "runs  before `b()`");
+    }
+
+    #[test]
+    fn prune_merges_one_line_and_strips_claims() {
+        let (repo, wiki) = (folder("one-line-repo"), folder("one-line-wiki"));
+        run_git(&repo, &["init", "-q"]);
+        commit(&repo, "a.rs", "fn a() { one(); }\n");
+        let older = claimed("a.rs", 1, "fn a()", "older");
+        let newer = Entry { added: 9, ..claimed("a.rs", 7, "one();", "calls one. `one();`") };
+        // The newer one is first, so the order of the rows does not decide.
+        write(&wiki, &[newer.clone(), older]).unwrap();
+        assert_eq!(prune(&wiki, &repo).unwrap(), PruneReport { removed: 0, merged: 1 });
+        assert_eq!(read(&wiki).unwrap(), [Entry { claim: "calls one.".into(), ..newer }]);
+        assert_eq!(prune(&wiki, &repo).unwrap(), PruneReport { removed: 0, merged: 0 });
     }
 
     #[test]
