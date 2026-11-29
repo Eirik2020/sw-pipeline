@@ -7,10 +7,11 @@ use pipeline::run::{run, Cfg};
 use pipeline::telemetry::{self, now_ms, Telemetry};
 use serde_json::json;
 use pipeline::workspace::{self, Workspace};
-use pipeline::{chart, signature, subsystem, validate, Pipeline};
+use pipeline::{chart, signature, subsystem, validate, wiki, Pipeline};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
@@ -22,6 +23,8 @@ const USAGE: &str = "usage:
   issue2pr validate                            check the pipeline file
   issue2pr report [--last N] [--json]          table of recorded runs (default: last 20)
   issue2pr harvest [--all]                     fetch the state of each run's PR with gh
+  issue2pr wiki add                            keep the cited facts of a report on stdin in the wiki
+  issue2pr wiki prune                          remove stale wiki entries whose commit is in HEAD
 A pipeline is called like a function: each start block is an input, given by position or as
 --NAME VALUE (or --NAME=VALUE), and each pass block is an output.
 options:
@@ -217,6 +220,42 @@ fn print_outputs(outputs: &[(String, String)], json: bool) {
     }
 }
 
+/// `wiki add` and `wiki prune`, on the repository in the current folder and the wiki folder in
+/// ISSUE2PR_WIKI.
+fn wiki_cmd(args: &[String]) {
+    let folder = env::var_os("ISSUE2PR_WIKI").filter(|d| !d.is_empty() && d != "off").map(PathBuf::from);
+    let repo = || env::current_dir().unwrap_or_else(|e| die(&format!("current folder: {e}")));
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["add"] => {
+            // The report passes through first, so that nothing that fails later can lose it.
+            let mut report = Vec::new();
+            std::io::stdin().read_to_end(&mut report).unwrap_or_else(|e| die(&format!("stdin: {e}")));
+            let mut out = std::io::stdout();
+            out.write_all(&report).and_then(|()| out.flush()).unwrap_or_else(|e| die(&format!("stdout: {e}")));
+            let Some(folder) = folder else {
+                telemetry::log("wiki is off (ISSUE2PR_WIKI), nothing added");
+                return;
+            };
+            let var = |key| env::var(key).unwrap_or_default();
+            let text = String::from_utf8_lossy(&report);
+            let r = wiki::add(&folder, &repo(), &text, &var("ISSUE2PR_BLOCK"), &var("ISSUE2PR_RUN"))
+                .unwrap_or_else(|e| die(&e));
+            telemetry::log(&format!(
+                "wiki: {} entries found, {} added, {} replaced, {} rejected as stale",
+                r.found, r.added, r.replaced, r.rejected
+            ));
+        }
+        ["prune"] => match folder {
+            Some(folder) => {
+                let removed = wiki::prune(&folder, &repo()).unwrap_or_else(|e| die(&e));
+                println!("removed {removed} stale wiki entries");
+            }
+            None => println!("wiki is off (ISSUE2PR_WIKI), nothing removed"),
+        },
+        _ => die(USAGE),
+    }
+}
+
 fn main() {
     if let Some(f) = Factory::locate(&repo_root()) {
         match f.apply_settings() {
@@ -233,6 +272,10 @@ fn main() {
         let Some(path) = args.get(i + 1) else { die(USAGE) };
         pipeline_path = PathBuf::from(path);
         args.drain(i..=i + 1);
+    }
+    // The wiki needs the settings but no pipeline.
+    if args.first().map(String::as_str) == Some("wiki") {
+        return wiki_cmd(&args[1..]);
     }
     let p = load(&pipeline_path);
 

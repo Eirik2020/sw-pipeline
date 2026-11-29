@@ -153,6 +153,41 @@ Editor in a browser tab instead, with no extra packages. The file dialogs are th
 
 Both use the same backend and the same web editor. The backend only answers requests addressed to localhost, and it only reads and writes `.toml` files.
 
+## Wiki
+
+The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`. So far there are two commands, `add` and `prune`; both run in the target repository (any folder of it):
+
+```
+ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki add < report.md
+```
+```
+ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki prune
+```
+
+`wiki add` reads a report on stdin and writes it to stdout unchanged, so it can sit in a chain of commands. It keeps each cited fact, a bullet with indented lines below whose backticked pieces are the code the claim rests on:
+
+```
+- `src/lib.rs:16-30`: `count` walks the bytes once.
+  It loops with `for &b in data {`.
+```
+
+The citation is `path:line` or `path:line-line`, followed by `:` and the claim. A bullet with no indented lines uses the backticked pieces of the claim; a bullet with no code at all is not kept. A fact is valid while every piece is still in the cited file, wherever it is and however the whitespace changed. A fact that is stale when added is rejected, and one with the same path, snippet and claim as an entry replaces it. The counts go to stderr. `ISSUE2PR_BLOCK` and `ISSUE2PR_RUN`, when set, are recorded as the block and run that reported the facts (the runner does not set them yet).
+
+`wiki prune` removes the entries that are stale and whose commit is in `HEAD`. Stale entries from other commits, such as unmerged branches, are kept. Both commands check the files as they are on disk, uncommitted changes included. Nothing locks the file, so two `add` runs at the same time can lose entries.
+
+The entries are in `entries.tsv`: a header line, then one line per entry with these tab-separated columns. In the text columns a backslash, a tab and a newline are written as `\\`, `\t` and `\n`.
+
+| Column | What it holds |
+|---|---|
+| `path` | The cited file, relative to the repository root |
+| `line` | The line of the first piece of code when the entry was added |
+| `snippet` | The pieces of code, one per line |
+| `claim` | What is said about the code |
+| `commit` | `HEAD` when the entry was added |
+| `block` | `ISSUE2PR_BLOCK` |
+| `run` | `ISSUE2PR_RUN` |
+| `added` | Time added, in milliseconds since the Unix epoch |
+
 ## Telemetry
 
 Every run records what happened in its artifact folder, so runs can be analysed and compared afterwards. Nothing extra needs to be switched on.
@@ -240,3 +275,4 @@ The factory is `SW_FACTORY`, or else a folder named `sw-factory` next to this ch
 | `ISSUE2PR_OUTCOME_TIMEOUT` | 900 | Seconds that `cargo test` may take |
 | `ISSUE2PR_OTEL_ENDPOINT` | unset | OTLP endpoint for Claude Code's OpenTelemetry export |
 | `ISSUE2PR_OTEL_PROTOCOL` | `grpc` | OTLP protocol (`grpc`, `http/protobuf` or `http/json`) |
+| `ISSUE2PR_WIKI` | unset | Wiki folder; unset or `off` disables it. A relative path is relative to the current folder |
