@@ -165,13 +165,16 @@ Both use the same backend and the same web editor. The backend only answers requ
 
 ## Wiki
 
-The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`; a run picks the folder (see Settings) and sets the variable for its blocks. So far there are two commands, `add` and `prune`; both run in the target repository (any folder of it):
+The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`; a run picks the folder (see Settings) and sets the variable for its blocks. There are three commands, `add`, `prune` and `query`; they run in the target repository (any folder of it):
 
 ```
 ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki add < report.md
 ```
 ```
 ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki prune
+```
+```
+ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki query [TERM...] [--path PREFIX]... [--limit N]
 ```
 
 `wiki add` reads a report on stdin and writes it to stdout unchanged, so it can sit in a chain of commands. It keeps each cited fact, a bullet with indented lines below whose backticked pieces are the code the claim rests on:
@@ -183,7 +186,19 @@ ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki prune
 
 The citation is `path:line` or `path:line-line`, followed by `:` and the claim. A bullet with no indented lines uses the backticked pieces of the claim; a bullet with no code at all is not kept. A fact is valid while every piece is still in the cited file, wherever it is and however the whitespace changed. A fact that is stale when added is rejected, and one with the same path, snippet and claim as an entry replaces it. The counts go to stderr. `ISSUE2PR_BLOCK` and `ISSUE2PR_RUN`, when set, are recorded as the block and run that reported the facts; the runner sets them for every block.
 
-`wiki prune` removes the entries that are stale and whose commit is in `HEAD`. Stale entries from other commits, such as unmerged branches, are kept. Both commands check the files as they are on disk, uncommitted changes included. Nothing locks the file, so two `add` runs at the same time can lose entries.
+`wiki prune` removes the entries that are stale and whose commit is in `HEAD`. Stale entries from other commits, such as unmerged branches, are kept. All three commands check the files as they are on disk, uncommitted changes included. Nothing locks the file, so two `add` runs at the same time can lose entries.
+
+`wiki query` is how agents read the wiki: a service block that allows `Bash(issue2pr wiki query:*)` gives an agent the command as a tool. It shows only valid entries, each at the line where its code is now, grouped by file and sorted by path and line:
+
+```
+## src/lib.rs
+L7: `Counts` holds one input's counts and derives `Default`.
+  `pub struct Counts { pub lines: usize, pub words: usize, pub bytes: usize, }`
+L120: `format_row` accepts any number of columns.
+  `pub fn format_row(values: &[usize], width: usize, name: Option<&str>) -> String`
+```
+
+An entry matches when any `TERM` is in its path, claim or code, ignoring case, or when its path starts with a `--path` prefix (relative to the repository root, case-sensitive). With neither terms nor prefixes the command prints an index instead: each file with its number of valid entries, then the total. At most `--limit` entries (default 40) are shown, followed by how many more matched. Everything after `--` is a term. When stale entries were hidden, the last line says how many. With the wiki off (`ISSUE2PR_WIKI` unset, empty or `off`) the command prints `The wiki is off.`, and with no entries `The wiki is empty.`; neither is an error.
 
 The entries are in `entries.tsv`: a header line, then one line per entry with these tab-separated columns. In the text columns a backslash, a tab and a newline are written as `\\`, `\t` and `\n`.
 
@@ -197,6 +212,19 @@ The entries are in `entries.tsv`: a header line, then one line per entry with th
 | `block` | `ISSUE2PR_BLOCK` |
 | `run` | `ISSUE2PR_RUN` |
 | `added` | Time added, in milliseconds since the Unix epoch |
+
+Each query appends one JSON object to `queries.jsonl` in the same folder, so that runs can measure whether the wiki is used. Nothing is logged when the wiki is off or its folder does not exist. A query that cannot be logged is still answered, with a warning on stderr.
+
+| Field | What it holds |
+|---|---|
+| `time` | Time of the query, in milliseconds since the Unix epoch |
+| `run` | `ISSUE2PR_RUN`, or null |
+| `block` | `ISSUE2PR_BLOCK`, or null |
+| `terms` | The terms, as given |
+| `paths` | The `--path` prefixes, as given |
+| `matched` | Valid entries that matched; for the index, all valid entries |
+| `shown` | Entries printed; 0 for the index |
+| `stale` | All stale entries in the wiki, whether or not they would match |
 
 ## Telemetry
 
