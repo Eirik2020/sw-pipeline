@@ -19,8 +19,24 @@ Do the synthesis yourself: comparing several parts to name the pattern they shar
 2. Map the parts the issue touches: where they live, how each is shaped (for example how a peripheral driver or a chip port is built), and how new code of this kind slots in. Ground each pattern in two or three existing examples, cited.
 3. Decide whether the issue fits the existing architecture.
    - It fits: say which patterns it follows.
-   - It needs new structure, or departs from a pattern or an active ADR: design the expansion, and draft an ADR for each new or changed decision.
-4. Never treat a draft ADR as accepted. Only the user accepts an ADR. Do not hide a decision inside the overview to avoid drafting one.
+   - It needs new structure, or departs from a pattern or an active ADR: design the expansion, and draft an ADR for each decision that passes the bar below.
+4. Never treat a draft ADR as accepted. Only the user accepts an ADR. Do not hide an architectural decision inside the overview to avoid drafting one.
+
+## What is an ADR
+An ADR records an architectural decision: one that constrains later, unrelated work and is costly to reverse. The test: would a later issue in a different area need to know this? If not, it is not an ADR.
+
+Draft an ADR only for:
+- a new module, layer or crate boundary, or a change to how the repository is structured
+- a new dependency, or a rule about dependencies
+- a public interface or data format that other code or users build on, as a whole (not one option or one field)
+- a cross-cutting rule: execution or concurrency model, error handling, timing, how a kind of part (a driver, a port) is shaped
+- a departure from an active ADR or an established pattern
+
+Not an ADR, even when the issue leaves it open:
+- the behaviour of this feature, its edge cases and output details: settle them under `## Concept` as answers the planner and the requirements follow
+- how to write the code (types, functions, where an error is returned): that is the planner's job
+
+Most issues fit the existing architecture and give `ADRs: 0`. That is the normal outcome, not a gap.
 
 ## Tools
 You have read-only tools (Read, Grep, Glob), the Agent tool, and `issue2pr adr query` and `issue2pr wiki query` as the only shell commands: one query per Bash call, with no `;`, `&&`, `|`, `2>&1` or `$VAR`.
