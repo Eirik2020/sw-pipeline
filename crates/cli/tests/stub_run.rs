@@ -27,10 +27,12 @@ fn run(name: &str, env: &[(&str, &str)]) -> Res {
         .env("PATH", path)
         .env("ISSUE2PR_OUT", dir.join("out"))
         .env("SW_FACTORY", dir.join("no-factory"))
+        // The stub repository is not a git repository, which `wiki add` needs.
+        .env("ISSUE2PR_WIKI", "off")
         .env("STUB_LOG", &log)
         .env("ISSUE2PR_WINDOW", "10000")
         .env("ISSUE2PR_OVERHEAD", "2000")
-        .env("ISSUE2PR_JOB_BUDGET", "1000");
+        .env("ISSUE2PR_JOB_BUDGET", "1200");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -64,7 +66,7 @@ fn agents_get_only_the_tools_their_lines_reach() {
             .map(|(_, t)| t.to_string())
             .unwrap_or_default()
     };
-    assert_eq!(tools_for("Research this repository"), "Read Grep Glob");
+    assert_eq!(tools_for("Research this repository"), "Read Grep Glob Bash(issue2pr wiki query:*)");
     let implement = tools_for("Implement the plan");
     assert!(implement.contains("Bash(gh pr create:*)"), "{implement}");
     assert!(implement.contains("Edit"), "{implement}");
@@ -164,8 +166,11 @@ fn a_run_records_its_events_contexts_and_summary() {
     assert_eq!(run["summary"]["last_report"], serde_json::json!({ "status": "done", "deviations": 1, "block": "implement" }));
     assert!(log.contains("[implement] reports status done, 1 deviations from the plan"), "{log}");
     let blocks: Vec<&str> = run["blocks"].as_array().unwrap().iter().map(|b| b["block"].as_str().unwrap()).collect();
-    assert_eq!(blocks, ["fetch-issue", "research", "plan", "implement", "verify-pr"]);
-    assert_eq!(run["blocks"][1]["outputs"]["research"]["to"], serde_json::json!(["plan.research"]));
+    assert_eq!(blocks, ["fetch-issue", "research", "wiki-research", "plan", "implement", "wiki-implement", "verify-pr"]);
+    assert_eq!(run["blocks"][1]["outputs"]["research"]["to"], serde_json::json!(["wiki-research.report"]));
+    assert_eq!(run["blocks"][2]["outputs"]["research"]["to"], serde_json::json!(["plan.research"]));
+    // The wiki is off in these runs.
+    assert!(run["summary"]["wiki"].is_null(), "{}", run["summary"]);
 
     let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
     let calls: Vec<serde_json::Value> = events
@@ -187,11 +192,13 @@ fn a_run_records_its_events_contexts_and_summary() {
         .arg("report")
         .env("ISSUE2PR_OUT", dir.parent().unwrap())
         .env("SW_FACTORY", dir.join("no-factory"))
+        .env_remove("ISSUE2PR_WIKI")
         .output()
         .unwrap();
     let table = String::from_utf8_lossy(&report.stdout);
     assert!(table.contains("research 2, plan 2, implement 2") || table.contains("implement 2, plan 2, research 2"), "{table}");
     assert!(table.contains("#1") && table.contains("1 runs, 1 passed (100%)"), "{table}");
+    assert!(table.contains("wiki q"), "{table}");
 }
 
 #[test]
@@ -223,6 +230,7 @@ fn feedback_keeps_every_version_of_the_package() {
     assert_eq!(std::fs::read_to_string(dir.join("research.research.v1.md")).unwrap(), "short rewritten handoff");
     assert_eq!(std::fs::read_to_string(dir.join("research.research.md")).unwrap(), "short rewritten handoff");
     assert!(dir.join("plan.input.round1.raw.md").exists());
+    assert_eq!(std::fs::read_to_string(dir.join("wiki-research.research.md")).unwrap(), "short rewritten handoff");
     let run = json(&dir.join("run.json"));
     assert!(run["summary"]["feedback_rounds"].as_u64().unwrap() >= 1);
 }
@@ -264,7 +272,7 @@ fn agents_cannot_use_tools_outside_their_services() {
     assert_eq!(r.code, 0, "{}", r.stderr);
     let seen = std::fs::read_to_string(&args_log).unwrap();
     let research = seen.lines().find(|l| l.contains("Research this repository")).unwrap();
-    assert!(research.contains("--tools Read,Grep,Glob --strict-mcp-config"), "{research}");
+    assert!(research.contains("--tools Read,Grep,Glob,Bash --strict-mcp-config"), "{research}");
     let implement = seen.lines().find(|l| l.contains("Implement the plan")).unwrap();
     assert!(implement.contains("--tools Read,Grep,Glob,Edit,Write,Bash --strict-mcp-config"), "{implement}");
 }

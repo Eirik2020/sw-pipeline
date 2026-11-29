@@ -29,6 +29,19 @@ ports = [
   { name = "research", dir = "out", type = "context" },
   { name = "fail", dir = "out", type = "error" },
   { name = "repo", dir = "out", type = "transaction" },
+  { name = "wiki", dir = "out", type = "transaction" },
+]
+
+[[block]]
+id = "wiki-research"
+kind = "step"
+command = ["issue2pr", "wiki", "add"]
+x = 720
+y = 280
+ports = [
+  { name = "report", dir = "in", type = "context" },
+  { name = "research", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
 ]
 
 [[block]]
@@ -36,7 +49,7 @@ id = "plan"
 kind = "agent"
 role = "Make an implementation plan for the issue in your input context."
 skills = ["planner"]
-x = 800
+x = 1000
 y = 180
 ports = [
   { name = "issue", dir = "in", type = "context" },
@@ -44,16 +57,18 @@ ports = [
   { name = "plan", dir = "out", type = "context" },
   { name = "fail", dir = "out", type = "error" },
   { name = "repo", dir = "out", type = "transaction" },
+  { name = "wiki", dir = "out", type = "transaction" },
 ]
 
 [[block]]
 id = "implement"
 kind = "agent"
-role = "Implement the plan in your input context on branch issue-{issue}, then open a pull request that closes #{issue}."
+role = "Implement the plan for the issue in your input context on branch issue-{issue}, then open a pull request that closes #{issue}."
 skills = ["implementer"]
-x = 1160
+x = 1360
 y = 180
 ports = [
+  { name = "issue", dir = "in", type = "context" },
   { name = "plan", dir = "in", type = "context" },
   { name = "log", dir = "out", type = "context" },
   { name = "fail", dir = "out", type = "error" },
@@ -63,10 +78,22 @@ ports = [
 ]
 
 [[block]]
+id = "wiki-implement"
+kind = "step"
+command = ["issue2pr", "wiki", "add"]
+x = 1640
+y = 180
+ports = [
+  { name = "report", dir = "in", type = "context" },
+  { name = "log", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+]
+
+[[block]]
 id = "verify-pr"
 kind = "step"
 command = ["gh", "pr", "view", "issue-{issue}", "--json", "url", "-q", ".url"]
-x = 1520
+x = 1920
 y = 180
 ports = [
   { name = "after", dir = "in", type = "context" },
@@ -77,14 +104,14 @@ ports = [
 [[block]]
 id = "pr"
 kind = "pass"
-x = 1800
+x = 2200
 y = 200
 ports = [{ name = "in", dir = "in", type = "context" }]
 
 [[block]]
 id = "fail"
 kind = "fail"
-x = 1800
+x = 2200
 y = 420
 ports = [{ name = "in", dir = "in", type = "error" }]
 
@@ -92,7 +119,15 @@ ports = [{ name = "in", dir = "in", type = "error" }]
 id = "repo-read"
 kind = "service"
 tools = ["Read", "Grep", "Glob"]
-x = 640
+x = 900
+y = -160
+ports = [{ name = "requests", dir = "in", type = "transaction" }]
+
+[[block]]
+id = "wiki"
+kind = "service"
+tools = ["Bash(issue2pr wiki query:*)"]
+x = 560
 y = -160
 ports = [{ name = "requests", dir = "in", type = "transaction" }]
 
@@ -100,7 +135,7 @@ ports = [{ name = "requests", dir = "in", type = "transaction" }]
 id = "repo-write"
 kind = "service"
 tools = ["Edit", "Write", "Bash(git:*)", "Bash(cargo:*)"]
-x = 1160
+x = 1360
 y = -160
 ports = [{ name = "requests", dir = "in", type = "transaction" }]
 
@@ -108,7 +143,7 @@ ports = [{ name = "requests", dir = "in", type = "transaction" }]
 id = "github-pr"
 kind = "service"
 tools = ["Bash(gh pr create:*)", "Bash(gh pr view:*)"]
-x = 1400
+x = 1640
 y = -160
 ports = [{ name = "requests", dir = "in", type = "transaction" }]
 
@@ -126,7 +161,15 @@ to = "plan.issue"
 
 [[line]]
 from = "research.research"
+to = "wiki-research.report"
+
+[[line]]
+from = "wiki-research.research"
 to = "plan.research"
+
+[[line]]
+from = "fetch-issue.issue"
+to = "implement.issue"
 
 [[line]]
 from = "plan.plan"
@@ -134,6 +177,10 @@ to = "implement.plan"
 
 [[line]]
 from = "implement.log"
+to = "wiki-implement.report"
+
+[[line]]
+from = "wiki-implement.log"
 to = "verify-pr.after"
 
 [[line]]
@@ -159,6 +206,22 @@ to = "repo-write.requests"
 [[line]]
 from = "implement.github"
 to = "github-pr.requests"
+
+[[line]]
+from = "research.wiki"
+to = "wiki.requests"
+
+[[line]]
+from = "plan.wiki"
+to = "wiki.requests"
+
+[[line]]
+from = "wiki-research.fail"
+to = "fail.in"
+
+[[line]]
+from = "wiki-implement.fail"
+to = "fail.in"
 
 [[line]]
 from = "fetch-issue.fail"

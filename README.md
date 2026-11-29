@@ -32,10 +32,22 @@ See [docs/design.md](docs/design.md) for the decisions behind it.
 A pipeline is called like a function or a program. Each `start` block is a named input, and each `pass` block a named output. Reaching the `fail` block is an error: the run exits with code 1 and the message on stderr.
 
 - The shipped pipeline is `issue2pr(issue) -> pr`. `issue2pr signature` prints a pipeline's signature.
+- In the shipped pipeline, the research and plan agents can query the wiki, and the steps `wiki-research` and `wiki-implement` add the cited facts of the research and of the implementer's report to it, passing the text on unchanged (see Wiki).
+- When a package that came through a `wiki add` step does not fit the next agent even after compaction, the feedback goes back through the step to the agent before it. The rewrite replaces what the agent and the step sent; the step is not run again.
 - Step commands and agent job roles can use the inputs as `{name}` placeholders, like `gh issue view {issue}`. A placeholder that is not an input fails validation.
 - Function blocks get the inputs as environment variables: input `issue` is `PIPELINE_INPUT_ISSUE`.
 - A subsystem block is a call of its inner pipeline, with the same contract: its input ports feed the inner start blocks, and placeholders inside use the inner pipeline's own inputs.
 - The editor's run form asks for one value per start block.
+- A step block gets its context inputs on stdin. A single input arrives as it is; several arrive as `# <port>` sections, each followed by its value, joined by a blank line, in port order. A step with no context inputs gets no stdin.
+
+Every block's process (agent calls, step commands and function blocks) gets these environment variables:
+
+| Variable | Value |
+|---|---|
+| `ISSUE2PR_WIKI` | The wiki folder (see Wiki), or `off` |
+| `ISSUE2PR_RUN` | The name of the run's folder |
+| `ISSUE2PR_BLOCK` | The block's id, without the subsystems it is in |
+| `PATH` | The folder of the running `issue2pr` first, so `issue2pr` in a step or in an agent's Bash is the same build as the runner |
 
 ## Function blocks
 
@@ -153,6 +165,73 @@ Editor in a browser tab instead, with no extra packages. The file dialogs are th
 
 Both use the same backend and the same web editor. The backend only answers requests addressed to localhost, and it only reads and writes `.toml` files.
 
+## Wiki
+
+The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`; a run picks the folder (see Settings) and sets the variable for its blocks. There are three commands, `add`, `prune` and `query`; they run in the target repository (any folder of it):
+
+```
+ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki add < report.md
+```
+```
+ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki prune
+```
+```
+ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki query [TERM...] [--path PREFIX]... [--limit N]
+```
+
+The shipped pipeline uses the wiki in four places. The `research` and `plan` agents are wired to the `wiki` service, so they can run `wiki query`: research starts with it, and the planner tries it to settle open questions. The step `wiki-research` adds the cited facts of the research before the plan gets it, and `wiki-implement` adds those in the **Wiki** section of the implementer's report (and any other cited bullet in it) before `verify-pr`.
+
+To compare runs with and without the wiki, run with `ISSUE2PR_WIKI=off`: the two steps only pass their input on, and queries print `The wiki is off.`. A problem with the wiki never fails a run: when `wiki add` cannot add (for example on a malformed `entries.tsv`, or in a folder without a git commit), it prints a warning and still passes its input on. `run.json` and `issue2pr report` show how much each run used the wiki (see Telemetry).
+
+`wiki add` reads a report on stdin and writes it to stdout unchanged, so it can sit in a chain of commands. It keeps each cited fact, a bullet with indented lines below whose backticked pieces are the code the claim rests on:
+
+```
+- `src/lib.rs:16-30`: `count` walks the bytes once.
+  It loops with `for &b in data {`.
+```
+
+The citation is `path:line` or `path:line-line`, followed by `:` and the claim. A bullet with no indented lines uses the backticked pieces of the claim; a bullet with no code at all is not kept. A fact is valid while every piece is still in the cited file, wherever it is and however the whitespace changed. A fact that is stale when added is rejected, and one with the same path, snippet and claim as an entry replaces it. The counts go to stderr. `ISSUE2PR_BLOCK` and `ISSUE2PR_RUN`, when set, are recorded as the block and run that reported the facts; the runner sets them for every block.
+
+`wiki prune` removes the entries that are stale and whose commit is in `HEAD`. Stale entries from other commits, such as unmerged branches, are kept. All three commands check the files as they are on disk, uncommitted changes included. Nothing locks the file, so two `add` runs at the same time can lose entries.
+
+`wiki query` is how agents read the wiki: a service block that allows `Bash(issue2pr wiki query:*)` gives an agent the command as a tool. It shows only valid entries, each at the line where its code is now, grouped by file and sorted by path and line:
+
+```
+## src/lib.rs
+L7: `Counts` holds one input's counts and derives `Default`.
+  `pub struct Counts { pub lines: usize, pub words: usize, pub bytes: usize, }`
+L120: `format_row` accepts any number of columns.
+  `pub fn format_row(values: &[usize], width: usize, name: Option<&str>) -> String`
+```
+
+An entry matches when any `TERM` is in its path, claim or code, ignoring case, or when its path starts with a `--path` prefix (relative to the repository root, case-sensitive). With neither terms nor prefixes the command prints an index instead: each file with its number of valid entries, then the total. At most `--limit` entries (default 40) are shown, followed by how many more matched. Everything after `--` is a term. When stale entries were hidden, the last line says how many. With the wiki off (`ISSUE2PR_WIKI` unset, empty or `off`) the command prints `The wiki is off.`, and with no entries `The wiki is empty.`; neither is an error.
+
+The entries are in `entries.tsv`: a header line, then one line per entry with these tab-separated columns. In the text columns a backslash, a tab and a newline are written as `\\`, `\t` and `\n`.
+
+| Column | What it holds |
+|---|---|
+| `path` | The cited file, relative to the repository root |
+| `line` | The line of the first piece of code when the entry was added |
+| `snippet` | The pieces of code, one per line |
+| `claim` | What is said about the code |
+| `commit` | `HEAD` when the entry was added |
+| `block` | `ISSUE2PR_BLOCK` |
+| `run` | `ISSUE2PR_RUN` |
+| `added` | Time added, in milliseconds since the Unix epoch |
+
+Each query appends one JSON object to `queries.jsonl` in the same folder, so that runs can measure whether the wiki is used. Nothing is logged when the wiki is off or its folder does not exist. A query that cannot be logged is still answered, with a warning on stderr.
+
+| Field | What it holds |
+|---|---|
+| `time` | Time of the query, in milliseconds since the Unix epoch |
+| `run` | `ISSUE2PR_RUN`, or null |
+| `block` | `ISSUE2PR_BLOCK`, or null |
+| `terms` | The terms, as given |
+| `paths` | The `--path` prefixes, as given |
+| `matched` | Valid entries that matched; for the index, all valid entries |
+| `shown` | Entries printed; 0 for the index |
+| `stale` | All stale entries in the wiki, whether or not they would match |
+
 ## Telemetry
 
 Every run records what happened in its artifact folder, so runs can be analysed and compared afterwards. Nothing extra needs to be switched on.
@@ -161,7 +240,7 @@ Every run records what happened in its artifact folder, so runs can be analysed 
 |---|---|
 | `run.log` | Every `issue2pr:` log line of the run. |
 | `events.jsonl` | One JSON object per event, written as it happens, so a stopped run keeps what it got to. Events: `block_start`, `block_end` (time, outputs with sizes and where each goes downstream), `step` (command, exit code, time), `agent_call`, `context`, `compaction`, `feedback`, `pass`. |
-| `run.json` | The summary: result, timing, inputs, model, settings, the sw-pipeline commit, the pipeline file's git hash, the target's remote and base commit, per-agent totals, every block, and the outcome. |
+| `run.json` | The summary: result, timing, inputs, model, settings, the sw-pipeline commit, the pipeline file's git hash, the target's remote and base commit, the wiki folder (`wiki`, null when off), per-agent totals, every block, and the outcome. |
 | `<call>.jsonl` | Every message of one agent call, from `claude --output-format stream-json`: each tool call and result, and each request's token usage. `<call>.json` is the final result message. |
 | `<call>.prompt.md`, `<call>.stdin.md`, `<call>.out.md` | What each agent call was asked, what it got on stdin, and its answer. Calls are named after the block, plus `-compactN` or `-feedbackN`. |
 | `<agent>.context.md` | Exactly what an agent saw: the appended skills, the prompt and the input, with token estimates. |
@@ -176,6 +255,16 @@ The implementer ends with a report: a `Status: done | partial | blocked` line an
 
 After the run, the outcome is measured in the result before the worktree is removed: commits and diff since the base commit, the changed files, and for a Cargo project the `cargo test` pass and fail counts (`ISSUE2PR_OUTCOME_TESTS=0` turns that off). A PR URL in the outputs becomes `pr_url`.
 
+`summary.wiki` in `run.json` says what the run did with the wiki; it is null when the wiki is off.
+
+| Field | What it holds |
+|---|---|
+| `entries_start` | Entries in `entries.tsv` when the run started, stale ones included; null when the file could not be read |
+| `entries_end` | The same when the run ended |
+| `queries` | Lines of `queries.jsonl` whose `run` is this run |
+| `shown` | Entries those queries showed |
+| `blocks` | `queries` and `shown` for each block that queried |
+
 Each run also appends one line to `<runs>/runs.jsonl`. Two commands read it:
 
 ```
@@ -185,7 +274,7 @@ Each run also appends one line to `<runs>/runs.jsonl`. Two commands read it:
 ./target/release/issue2pr harvest
 ```
 
-`report` prints a table of the last runs (`--last N`, `--json`): result, time, turns per agent, peak context, estimate-to-real ratio, permission denials, compactions and feedback rounds, diff, tests and the PR, with averages below. `harvest` asks `gh` for the current state of each run's PR and saves it as `pr.json` in the run folder: open, merged or closed, merge time, reviews, comments, commits and CI checks. Merged and closed PRs are skipped unless `--all` is given. `report` shows what `harvest` found.
+`report` prints a table of the last runs (`--last N`, `--json`): result, time, turns per agent, peak context, estimate-to-real ratio, permission denials, compactions and feedback rounds, wiki queries (`wiki q`; `-` when the wiki was off), diff, tests and the PR, with averages below. `harvest` asks `gh` for the current state of each run's PR and saves it as `pr.json` in the run folder: open, merged or closed, merge time, reviews, comments, commits and CI checks. Merged and closed PRs are skipped unless `--all` is given. `report` shows what `harvest` found.
 
 ### Analysis
 
@@ -255,3 +344,4 @@ The factory is `SW_FACTORY`, or else a folder named `sw-factory` next to this ch
 | `ISSUE2PR_OUTCOME_TIMEOUT` | 900 | Seconds that `cargo test` may take |
 | `ISSUE2PR_OTEL_ENDPOINT` | unset | OTLP endpoint for Claude Code's OpenTelemetry export |
 | `ISSUE2PR_OTEL_PROTOCOL` | `grpc` | OTLP protocol (`grpc`, `http/protobuf` or `http/json`) |
+| `ISSUE2PR_WIKI` | factory `wiki/<repo>/`, else off | Wiki folder; `off` or empty disables it. A relative path is relative to the current folder. A run creates the folder if it is missing. The `wiki` commands run by hand have no default: they are off when it is unset |

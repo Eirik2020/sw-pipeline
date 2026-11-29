@@ -1,0 +1,134 @@
+//! `issue2pr wiki add` passes the report through unchanged and keeps its cited facts, and
+//! `issue2pr wiki query` shows them.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const REPORT: &[u8] = b"- `a.rs:1`: a exists\n  `fn a()`\nnot UTF-8: \xff\n";
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("issue2pr-wiki-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// `issue2pr wiki ...` in `dir`. There is no factory and no pipeline file.
+fn wiki_command(dir: &Path, args: &[&str], wiki: Option<&Path>) -> Command {
+    let missing = dir.join("missing");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_issue2pr"));
+    cmd.arg("wiki")
+        .args(args)
+        .current_dir(dir)
+        .env("SW_FACTORY", &missing)
+        .env("ISSUE2PR_PIPELINE", missing.join("pipeline.toml"))
+        .env_remove("ISSUE2PR_WIKI")
+        .env_remove("ISSUE2PR_BLOCK")
+        .env_remove("ISSUE2PR_RUN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(wiki) = wiki {
+        cmd.env("ISSUE2PR_WIKI", wiki);
+    }
+    cmd
+}
+
+/// Runs `wiki add` in `dir` with REPORT on stdin.
+fn add(dir: &Path, wiki: Option<&Path>) -> Output {
+    let mut child = wiki_command(dir, &["add"], wiki).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(REPORT).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+#[test]
+fn add_without_a_wiki_only_passes_the_report_on() {
+    let dir = folder("off");
+    let out = add(&dir, None);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(out.stdout, REPORT);
+    assert!(err.contains("wiki is off (ISSUE2PR_WIKI), nothing added"), "{err}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[test]
+fn add_keeps_the_facts() {
+    let (repo, wiki) = (folder("repo"), folder("store"));
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+    git(&repo, &["add", "a.rs"]);
+    git(&repo, &["commit", "-q", "-m", "a"]);
+    let out = add(&repo, Some(&wiki));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(out.stdout, REPORT);
+    assert!(err.contains("wiki: 1 entries found, 1 added, 0 replaced, 0 rejected as stale"), "{err}");
+    assert!(wiki.join("entries.tsv").is_file());
+}
+
+#[test]
+fn query_says_when_the_wiki_is_off() {
+    let dir = folder("query-off");
+    for wiki in [None, Some(Path::new("off"))] {
+        let out = wiki_command(&dir, &["query", "a"], wiki).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "The wiki is off.\n");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[test]
+fn query_of_a_new_wiki_says_it_is_empty() {
+    let (dir, wiki) = (folder("query-empty-repo"), folder("query-empty-store"));
+    let out = wiki_command(&dir, &["query"], Some(&wiki)).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "The wiki is empty.\n");
+    assert_eq!(std::fs::read_to_string(wiki.join("queries.jsonl")).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn query_shows_what_was_added_and_logs_the_caller() {
+    let (repo, wiki) = (folder("query-repo"), folder("query-store"));
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+    git(&repo, &["add", "a.rs"]);
+    git(&repo, &["commit", "-q", "-m", "a"]);
+    assert!(add(&repo, Some(&wiki)).status.success());
+    let out = wiki_command(&repo, &["query", "exists", "--limit=5"], Some(&wiki))
+        .env("ISSUE2PR_RUN", "run-7")
+        .env("ISSUE2PR_BLOCK", "plan")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "## a.rs\nL1: a exists\n  `fn a()`\n");
+    let log = std::fs::read_to_string(wiki.join("queries.jsonl")).unwrap();
+    assert!(log.contains(r#""run":"run-7""#), "{log}");
+    assert!(log.contains(r#""block":"plan""#), "{log}");
+}
+
+#[test]
+fn query_refuses_bad_arguments() {
+    let dir = folder("query-usage");
+    let bad: [&[&str]; 5] = [&["--all"], &["--limit", "many"], &["--path"], &["--path="], &[" "]];
+    for args in bad {
+        let out = wiki_command(&dir, &[&["query"], args].concat(), None).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(err.contains("usage:"), "{args:?}: {err}");
+    }
+    let out = wiki_command(&dir, &["query", "--", "--all"], None).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}

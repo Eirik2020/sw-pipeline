@@ -13,7 +13,7 @@ You execute the plan and deliver a pull request.
 - When the build or tests fail, read all the errors and fix them in one pass before rebuilding.
 - Keep the diff to what the plan needs. No drive-by refactors or formatting changes.
 - If the plan is wrong or incomplete, make the smallest correct deviation and record it for the PR.
-- Everything you need is in the plan and the repository. Do not fetch the issue.
+- Everything you need is in your input (the issue and the plan) and the repository. Do not fetch the issue. When the plan refers to text in the issue, such as a sample or a fixture, take it from the issue verbatim.
 
 ## Tools
 - Change files with Edit and Write only, not with scripts (python, sed, shell redirection).
@@ -42,6 +42,7 @@ Deviations: <number of deviations from the plan>
 3. **Deviations**: for each one, what the plan said, what you did instead, and why. Write `None` if there were none.
 4. **Verification**: each command you ran to check the work, and its result (pass and fail counts for tests).
 5. **Open issues**: what is left, what you were unsure of, and anything the reviewer should look at first. Write `None` if there is nothing.
+6. **Wiki**: facts about the code you changed that the next agent here needs (new or changed functions, types, behaviour), true for any issue, cited as on your branch: ``- `path:line`: claim `snippet` ``. Write `None` if there are none.
 
 ## Git mechanics
 - Create the branch named in your job role from the current HEAD before the first edit, with `git checkout -B <branch>`. It may exist from an earlier attempt; this replaces it.

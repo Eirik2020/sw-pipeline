@@ -106,6 +106,7 @@ fn cli(dir: &Path, args: &[&str]) -> Res {
         .args(args)
         .env("ISSUE2PR_OUT", dir.join("out"))
         .env("SW_FACTORY", dir.join("no-factory"))
+        .env_remove("ISSUE2PR_WIKI")
         .output()
         .unwrap();
     Res {

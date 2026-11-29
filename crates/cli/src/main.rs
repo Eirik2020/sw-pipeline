@@ -7,10 +7,11 @@ use pipeline::run::{run, Cfg};
 use pipeline::telemetry::{self, now_ms, Telemetry};
 use serde_json::json;
 use pipeline::workspace::{self, Workspace};
-use pipeline::{analysis, chart, signature, subsystem, validate, Pipeline};
+use pipeline::{analysis, chart, signature, subsystem, validate, wiki, Pipeline};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
@@ -24,6 +25,10 @@ const USAGE: &str = "usage:
   issue2pr harvest [--all]                     fetch the state of each run's PR with gh
   issue2pr analyze [--json] [--stdout]         analyse every run folder: writes <run>/analysis.json
                                                and runs/analysis.md (also done after each run)
+  issue2pr wiki add                            keep the cited facts of a report on stdin in the wiki
+  issue2pr wiki prune                          remove stale wiki entries whose commit is in HEAD
+  issue2pr wiki query [TERM...] [--path PREFIX]... [--limit N]
+                                               show the valid wiki entries that match, or an index
 A pipeline is called like a function: each start block is an input, given by position or as
 --NAME VALUE (or --NAME=VALUE), and each pass block is an output.
 options:
@@ -133,9 +138,17 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
             Err(e) => die(&format!("out dir {}: {e}", dir.display())),
         })
         .expect("an unused folder name");
+    let factory = Factory::locate(&repo_root());
     // Compiled function blocks, kept between runs.
-    let cache = Factory::locate(&repo_root()).map_or_else(|| out.join("../functions"), |f| f.root.join("cache/functions"));
+    let cache = factory.as_ref().map_or_else(|| out.join("../functions"), |f| f.root.join("cache/functions"));
+    let setting = env::var_os("ISSUE2PR_WIKI");
+    let wiki = wiki::folder(setting.as_deref(), factory.as_ref().map(|f| f.root.as_path()), &repo_name).map(|dir| {
+        fs::create_dir_all(&dir)
+            .and_then(|()| std::path::absolute(&dir))
+            .unwrap_or_else(|e| die(&format!("wiki folder {}: {e}", dir.display())))
+    });
     Cfg {
+        wiki,
         model: env_or("ISSUE2PR_MODEL", "sonnet".to_string()),
         window,
         start_limit,
@@ -219,6 +232,104 @@ fn print_outputs(outputs: &[(String, String)], json: bool) {
     }
 }
 
+struct Search {
+    terms: Vec<String>,
+    paths: Vec<String>,
+    limit: usize,
+}
+
+/// Reads `wiki query`'s arguments: terms, `--path` (repeated) and `--limit`. After `--`,
+/// everything is a term.
+fn parse_query(args: &[String]) -> Search {
+    let usage = |what: String| -> ! { die(&format!("{what}\n{USAGE}")) };
+    let mut search = Search { terms: vec![], paths: vec![], limit: wiki::QUERY_LIMIT };
+    let mut flags = true;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if flags && a == "--" {
+            flags = false;
+            continue;
+        }
+        let Some(flag) = a.strip_prefix("--").filter(|_| flags) else {
+            if a.trim().is_empty() {
+                usage("a term is blank".into());
+            }
+            search.terms.push(a.clone());
+            continue;
+        };
+        let (name, inline) = match flag.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (flag, None),
+        };
+        if name != "path" && name != "limit" {
+            usage(format!("unknown option --{name}"));
+        }
+        let value = inline.or_else(|| it.next().cloned()).unwrap_or_else(|| usage(format!("--{name} needs a value")));
+        if name == "limit" {
+            search.limit = value.parse().unwrap_or_else(|_| usage(format!("--limit {value} is not a number")));
+        } else if value.is_empty() {
+            usage("--path is empty".into());
+        } else {
+            search.paths.push(value);
+        }
+    }
+    search
+}
+
+/// `wiki add`, `wiki prune` and `wiki query`, on the repository in the current folder and the
+/// wiki folder in ISSUE2PR_WIKI.
+fn wiki_cmd(args: &[String]) {
+    let folder = env::var_os("ISSUE2PR_WIKI").filter(|d| !d.is_empty() && d != "off").map(PathBuf::from);
+    let repo = || env::current_dir().unwrap_or_else(|e| die(&format!("current folder: {e}")));
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["add"] => {
+            // The report passes through first, so that nothing that fails later can lose it.
+            let mut report = Vec::new();
+            std::io::stdin().read_to_end(&mut report).unwrap_or_else(|e| die(&format!("stdin: {e}")));
+            let mut out = std::io::stdout();
+            out.write_all(&report).and_then(|()| out.flush()).unwrap_or_else(|e| die(&format!("stdout: {e}")));
+            let Some(folder) = folder else {
+                telemetry::log("wiki is off (ISSUE2PR_WIKI), nothing added");
+                return;
+            };
+            let var = |key| env::var(key).unwrap_or_default();
+            let text = String::from_utf8_lossy(&report);
+            // The wiki is a cache: a problem with it is a warning, and the report still goes on.
+            let r = match wiki::add(&folder, &repo(), &text, &var("ISSUE2PR_BLOCK"), &var("ISSUE2PR_RUN")) {
+                Ok(r) => r,
+                Err(e) => return telemetry::log(&format!("WARNING: wiki: nothing added: {e}")),
+            };
+            telemetry::log(&format!(
+                "wiki: {} entries found, {} added, {} replaced, {} rejected as stale",
+                r.found, r.added, r.replaced, r.rejected
+            ));
+        }
+        ["prune"] => match folder {
+            Some(folder) => {
+                let removed = wiki::prune(&folder, &repo()).unwrap_or_else(|e| die(&e));
+                println!("removed {removed} stale wiki entries");
+            }
+            None => println!("wiki is off (ISSUE2PR_WIKI), nothing removed"),
+        },
+        ["query", ..] => {
+            let search = parse_query(&args[1..]);
+            let Some(folder) = folder else {
+                println!("The wiki is off.");
+                return;
+            };
+            let var = |key| env::var(key).ok().filter(|v| !v.is_empty());
+            let q = wiki::Query { terms: &search.terms, paths: &search.paths, limit: search.limit };
+            let (run, block) = (var("ISSUE2PR_RUN"), var("ISSUE2PR_BLOCK"));
+            let r = wiki::query(&folder, &repo(), &q, run.as_deref(), block.as_deref()).unwrap_or_else(|e| die(&e));
+            if let Some(w) = r.warning {
+                eprintln!("issue2pr: {w}");
+            }
+            println!("{}", r.text);
+        }
+        _ => die(USAGE),
+    }
+}
+
 fn main() {
     if let Some(f) = Factory::locate(&repo_root()) {
         match f.apply_settings() {
@@ -235,6 +346,10 @@ fn main() {
         let Some(path) = args.get(i + 1) else { die(USAGE) };
         pipeline_path = PathBuf::from(path);
         args.drain(i..=i + 1);
+    }
+    // The wiki needs the settings but no pipeline.
+    if args.first().map(String::as_str) == Some("wiki") {
+        return wiki_cmd(&args[1..]);
     }
     let p = load(&pipeline_path);
 
@@ -268,6 +383,7 @@ fn main() {
                 workspace::prepare(&cfg.repo, &cfg.out.join("worktree")).unwrap_or_else(|e| die(&e))
             };
             telemetry::log(&ws.describe());
+            telemetry::log(&format!("wiki: {}", cfg.wiki.as_ref().map_or("off".into(), |w| w.display().to_string())));
             cfg.repo = ws.path().to_path_buf();
             let base_commit = git(&cfg.repo, &["rev-parse", "HEAD"]);
             let mut shown: Vec<String> = cfg.inputs.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
@@ -282,8 +398,9 @@ fn main() {
                 cfg.role_budget,
                 cfg.out.display()
             ));
+            let wiki_start = cfg.wiki.as_deref().and_then(wiki::count);
             let result = run(&cfg, &p);
-            let rec = Record { cfg: &cfg, pipeline: &pipeline_path, origin: &origin_repo, ws: &ws, base: base_commit, started };
+            let rec = Record { cfg: &cfg, pipeline: &pipeline_path, origin: &origin_repo, ws: &ws, base: base_commit, started, wiki_start };
             tidy(&cfg.root);
             match result {
                 Ok(outputs) => {
@@ -354,6 +471,8 @@ struct Record<'a> {
     ws: &'a Workspace,
     base: Option<String>,
     started: u64,
+    /// Entries in the wiki when the run started.
+    wiki_start: Option<usize>,
 }
 
 impl Record<'_> {
@@ -365,7 +484,10 @@ impl Record<'_> {
         let limit = std::time::Duration::from_secs(env_or("ISSUE2PR_OUTCOME_TIMEOUT", 900));
         let outcome = telemetry::outcome(&cfg.repo, self.base.as_deref(), tests, limit, &cfg.out);
         let events = cfg.tel.events();
-        let summary = telemetry::summarize(&events);
+        let mut summary = telemetry::summarize(&events);
+        // The folder's name is the run's name in the query log (ISSUE2PR_RUN).
+        let wiki_run = cfg.root.file_name().unwrap_or_default().to_string_lossy();
+        summary["wiki"] = json!(cfg.wiki.as_deref().map(|w| wiki::summary(w, &wiki_run, self.wiki_start)));
         let ended = now_ms();
         let outputs: serde_json::Map<String, serde_json::Value> = match result {
             Ok(o) => o.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect(),
@@ -404,6 +526,7 @@ impl Record<'_> {
         });
         let mut full = common.clone();
         full["pipeline_file"] = json!(self.pipeline);
+        full["wiki"] = json!(cfg.wiki);
         full["pipeline_blob"] = json!(git(&tool_dir, &["hash-object", &self.pipeline.to_string_lossy()]));
         full["sw_pipeline"] = json!({
             "commit": git(&tool_dir, &["rev-parse", "HEAD"]),

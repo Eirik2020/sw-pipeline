@@ -106,7 +106,7 @@ fn tools_come_from_wired_services() {
         assert!(tools.contains(&t.to_string()), "{tools:?}");
     }
     let research = p.tools_of(p.block("research").unwrap());
-    assert_eq!(research, vec!["Read", "Grep", "Glob"]);
+    assert_eq!(research, vec!["Read", "Grep", "Glob", "Bash(issue2pr wiki query:*)"]);
 }
 
 #[test]
@@ -114,7 +114,8 @@ fn chart_draws_every_line() {
     let p = shipped();
     let g = chart::mermaid(&p);
     assert!(g.starts_with("flowchart LR"));
-    assert!(g.contains("b_research -- \"research<br/>compact if over budget\" --> b_plan"));
+    assert!(g.contains("b_research -- research --> b_wiki_research"), "{g}");
+    assert!(g.contains("b_wiki_research -- research --> b_plan"), "{g}");
     assert!(g.contains("b_implement <-.-> b_github_pr"));
     assert!(g.contains("b_plan -. fail .-> b_fail"));
 }

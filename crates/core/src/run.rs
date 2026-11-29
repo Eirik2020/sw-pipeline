@@ -6,6 +6,7 @@ use crate::telemetry::{self, now_ms, Telemetry};
 use crate::model::{Block, Dir, Kind, Pipeline, PortType};
 use crate::validate::{order, validate};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,6 +27,8 @@ pub struct Cfg {
     pub job_budget: usize,
     pub compact_tries: usize,
     pub repo: PathBuf,
+    /// The repo wiki's folder (absolute), or None when the wiki is off.
+    pub wiki: Option<PathBuf>,
     pub out: PathBuf,
     pub skills: PathBuf,
     /// Folder of the pipeline file. Function blocks find their code relative to it.
@@ -170,6 +173,7 @@ fn agent(
     cmd.args(["--tools", &base_tools(tools).join(","), "--strict-mcp-config"]);
     cmd.arg("--allowedTools").args(tools);
     otel_env(cfg, &mut cmd, block, name);
+    cmd.envs(block_env(cfg, block));
     let start = now_ms();
     let stream = cfg.file(&format!("{name}.jsonl"));
     let base = json!({
@@ -477,11 +481,13 @@ fn run_graph(cfg: &Cfg, p: &Pipeline) -> Result<Vec<(String, String)>, String> {
                 continue;
             }
             Kind::Fail | Kind::Service => continue,
-            Kind::Step => run_step(cfg, b).map(single),
+            Kind::Step => run_step(cfg, b, &named_inputs(&values)).map(single),
             Kind::Agent => run_agent(cfg, p, b, &mut values, &mut sessions).map(single),
             Kind::Function => {
                 log(&format!("[{}] running function {}", b.id, b.source));
-                let vars = input_vars(cfg);
+                let mut vars: Vec<(String, OsString)> =
+                    input_vars(cfg).into_iter().map(|(k, v)| (k, v.into())).collect();
+                vars.extend(block_env(cfg, &b.id));
                 let env = function::Env {
                     cache: &cfg.cache,
                     work: &cfg.out.join(format!("{}-io", b.id)),
@@ -567,13 +573,51 @@ fn input_vars(cfg: &Cfg) -> Vec<(String, String)> {
     vars
 }
 
-fn run_step(cfg: &Cfg, b: &Block) -> Result<String, String> {
+/// The variables every block's process gets. PATH starts with the running executable's folder,
+/// so that `issue2pr` in a block is the same build as the runner.
+fn block_env(cfg: &Cfg, block: &str) -> Vec<(String, OsString)> {
+    let wiki = cfg.wiki.as_ref().map_or_else(|| "off".into(), |w| w.clone().into_os_string());
+    let run = cfg.root.file_name().unwrap_or_default().to_os_string();
+    let mut vars: Vec<(String, OsString)> = vec![
+        ("ISSUE2PR_WIKI".into(), wiki),
+        ("ISSUE2PR_RUN".into(), run),
+        ("ISSUE2PR_BLOCK".into(), block.into()),
+    ];
+    let exe = std::env::current_exe().ok();
+    if let Some(dir) = exe.as_deref().and_then(Path::parent) {
+        let old = std::env::var_os("PATH").filter(|p| !p.is_empty());
+        // An empty entry would mean the current folder, so an empty PATH is not split.
+        let rest = old.iter().flat_map(std::env::split_paths);
+        if let Ok(path) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest)) {
+            vars.push(("PATH".into(), path));
+        }
+    }
+    vars
+}
+
+/// `# <port>\n<value>` sections joined by a blank line.
+fn sections<'a>(parts: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    parts.map(|(port, value)| format!("# {port}\n{value}")).collect::<Vec<_>>().join("\n\n")
+}
+
+/// What a step reads on stdin: nothing, its single input as it is, or one section per input.
+fn step_input(inputs: &[(String, String)]) -> Option<String> {
+    match inputs {
+        [] => None,
+        [(_, only)] => Some(only.clone()),
+        many => Some(sections(many.iter().map(|(k, v)| (k.as_str(), v.as_str())))),
+    }
+}
+
+fn run_step(cfg: &Cfg, b: &Block, inputs: &[(String, String)]) -> Result<String, String> {
     let argv: Vec<String> = b.command.iter().map(|a| cfg.fill(a)).collect();
     log(&format!("[{}] running {}", b.id, argv.join(" ")));
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]).current_dir(&cfg.repo);
+    cmd.envs(block_env(cfg, &b.id));
     let start = now_ms();
-    let res = process::run(&mut cmd, None, cfg.step_timeout, false, &argv[0]);
+    let input = step_input(inputs);
+    let res = process::run(&mut cmd, input.as_deref().map(str::as_bytes), cfg.step_timeout, false, &argv[0]);
     let mut ev = json!({ "block": b.id, "argv": argv, "ms": now_ms() - start });
     let out = match res {
         Ok(out) => out,
@@ -597,6 +641,25 @@ fn run_step(cfg: &Cfg, b: &Block) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// A step that sends its one context input on unchanged.
+fn passes_through(b: &Block) -> bool {
+    b.kind == Kind::Step && b.command == ["issue2pr", "wiki", "add"] && context_inputs(b).count() == 1
+}
+
+/// The block and port whose text reaches `block.port`, followed back through pass-through
+/// steps, and the (block, port) outputs of those steps.
+#[allow(clippy::type_complexity)]
+fn origin_of<'a>(p: &'a Pipeline, block: &str, port: &str) -> Option<(&'a Block, &'a str, Vec<(String, String)>)> {
+    let (mut src, mut sp) = p.source_of(block, port)?;
+    let mut passed = Vec::new();
+    while passes_through(src) {
+        passed.push((src.id.clone(), sp.to_string()));
+        let input = context_inputs(src).next()?;
+        (src, sp) = p.source_of(&src.id, input)?;
+    }
+    Some((src, sp, passed))
+}
+
 fn run_agent(
     cfg: &Cfg,
     p: &Pipeline,
@@ -618,11 +681,7 @@ fn run_agent(
                 (port.to_string(), format!("{}.{sp}", src.id), v)
             })
             .collect();
-        let input = parts
-            .iter()
-            .map(|(k, _, v)| format!("# {k}\n{v}"))
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let input = sections(parts.iter().map(|(k, _, v)| (k.as_str(), v.as_str())));
         let total = est_tokens(&input);
         let parts_ev: Vec<_> = parts
             .iter()
@@ -644,10 +703,10 @@ fn run_agent(
             Err(over) => over,
         };
         let producer = ports.iter().rev().find_map(|port| {
-            let (src, sp) = p.source_of(&b.id, port)?;
-            (src.kind == Kind::Agent && sessions.contains_key(&src.id)).then_some((src, sp))
+            let (src, sp, passed) = origin_of(p, &b.id, port)?;
+            (src.kind == Kind::Agent && sessions.contains_key(&src.id)).then_some((src, sp, passed))
         });
-        let Some((src, sp)) = producer else {
+        let Some((src, sp, passed)) = producer else {
             return Err(format!(
                 "ERROR: input context for {} failed at compaction (~{} tokens, budget {})",
                 b.id, over.tokens, over.budget
@@ -705,6 +764,13 @@ fn run_agent(
                 "after": cfg.rel(&format!("{}.{sp}.v{round}.md", src.id)),
             }),
         );
+        // The steps in between are not run again: they would send the same text on, trimmed
+        // as every step's output is.
+        for (block, port) in passed {
+            let text = out.text.trim().to_string();
+            fs::write(cfg.file(&format!("{block}.{port}.md")), &text).ok();
+            values.insert((block, port), text);
+        }
         values.insert(key, out.text);
         sessions.insert(src.id.clone(), out.session);
     };
@@ -738,4 +804,76 @@ fn run_agent(
     )?;
     sessions.insert(b.id.clone(), out.session);
     Ok(out.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A configuration whose repository and run folder are one new temp folder.
+    fn cfg(name: &str) -> Cfg {
+        let dir = std::env::temp_dir().join(format!("issue2pr-run-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Cfg {
+            model: "sonnet".into(),
+            window: 10_000,
+            start_limit: 4_000,
+            role_budget: 150,
+            job_budget: 1_000,
+            compact_tries: 1,
+            repo: dir.clone(),
+            wiki: None,
+            out: dir.clone(),
+            skills: dir.clone(),
+            base: dir.clone(),
+            cache: dir.clone(),
+            agent_timeout: Duration::from_secs(10),
+            step_timeout: Duration::from_secs(10),
+            inputs: HashMap::new(),
+            overhead: crate::overhead::Overhead::fixed(0),
+            tel: Telemetry::new(&dir).unwrap(),
+            root: dir,
+            scope: String::new(),
+        }
+    }
+
+    /// Runs `command`, a TOML array, as the step `say`.
+    fn step(cfg: &Cfg, command: &str, inputs: &[(&str, &str)]) -> String {
+        let toml = format!("[[block]]\nid = \"say\"\nkind = \"step\"\ncommand = {command}\n");
+        let p = Pipeline::from_toml(&toml).unwrap();
+        let inputs: Vec<(String, String)> = inputs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        run_step(cfg, p.block("say").unwrap(), &inputs).unwrap()
+    }
+
+    #[test]
+    fn a_step_without_inputs_gets_no_stdin() {
+        assert_eq!(step_input(&[]), None);
+        assert_eq!(step(&cfg("none"), r#"["cat"]"#, &[]), "");
+    }
+
+    #[test]
+    fn a_step_gets_a_single_input_as_it_is() {
+        assert_eq!(step(&cfg("one"), r#"["cat"]"#, &[("a", "first\nline")]), "first\nline");
+    }
+
+    #[test]
+    fn a_step_gets_several_inputs_in_sections() {
+        let out = step(&cfg("two"), r#"["cat"]"#, &[("a", "first"), ("b", "second")]);
+        assert_eq!(out, "# a\nfirst\n\n# b\nsecond");
+    }
+
+    #[test]
+    fn a_step_gets_the_block_environment() {
+        let mut cfg = cfg("env");
+        let command = r#"["sh", "-c", 'echo "$ISSUE2PR_WIKI"; echo "$ISSUE2PR_RUN"; echo "$ISSUE2PR_BLOCK"; echo "${PATH%%:*}"']"#;
+        let exe = std::env::current_exe().unwrap();
+        let run = cfg.root.file_name().unwrap().to_string_lossy().into_owned();
+        let expected = |wiki: &str| format!("{wiki}\n{run}\nsay\n{}", exe.parent().unwrap().display());
+        assert_eq!(step(&cfg, command, &[]), expected("off"));
+        cfg.wiki = Some(cfg.root.join("wiki"));
+        // The run is named after the top-level folder, also inside a subsystem.
+        cfg.out = cfg.root.join("inner");
+        assert_eq!(step(&cfg, command, &[]), expected(&cfg.root.join("wiki").display().to_string()));
+    }
 }
