@@ -1,5 +1,6 @@
 mod report;
 
+use pipeline::overhead::Overhead;
 use pipeline::run::{run, Cfg};
 use pipeline::telemetry::{self, now_ms, Telemetry};
 use serde_json::json;
@@ -72,13 +73,16 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
     let repo = fs::canonicalize(repo).unwrap_or_else(|e| die(&format!("repo dir: {e}")));
     let window: usize = env_or("ISSUE2PR_WINDOW", 1_000_000);
     let ratio: f64 = env_or("ISSUE2PR_RATIO", 0.4);
-    let overhead: usize = env_or("ISSUE2PR_OVERHEAD", 15_000);
-    let budget = ((window as f64 * ratio) as usize)
-        .checked_sub(overhead)
-        .unwrap_or_else(|| die("overhead is larger than the start limit"));
+    let start_limit = (window as f64 * ratio) as usize;
+    // Claude's own share of the context: one number from ISSUE2PR_OVERHEAD, or else measured
+    // per tool set in earlier runs.
+    let overhead = match env::var("ISSUE2PR_OVERHEAD") {
+        Ok(_) => Overhead::fixed(env_or("ISSUE2PR_OVERHEAD", 0)),
+        Err(_) => Overhead::learn(&out_root()),
+    };
     let job_budget: usize = env_or("ISSUE2PR_JOB_BUDGET", 20_000);
-    if job_budget >= budget {
-        die("job budget must be smaller than the context budget");
+    if job_budget >= start_limit {
+        die("job budget must be smaller than the start limit");
     }
     let repo_name = repo
         .file_name()
@@ -103,7 +107,7 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
     Cfg {
         model: env_or("ISSUE2PR_MODEL", "sonnet".to_string()),
         window,
-        budget,
+        start_limit,
         role_budget: env_or("ISSUE2PR_ROLE_BUDGET", 150),
         job_budget,
         compact_tries: env_or("ISSUE2PR_COMPACT_TRIES", 2),
@@ -231,11 +235,11 @@ fn main() {
             let mut shown: Vec<String> = cfg.inputs.iter().map(|(k, v)| format!("{k}={v:?}")).collect();
             shown.sort();
             telemetry::log(&format!(
-                "{} with {}, model {}, start budget {} tokens (job section max {}, role max {}), artifacts in {}",
+                "{} with {}, model {}, start limit {} tokens (job section max {}, role max {}), artifacts in {}",
                 pipeline_path.display(),
                 if shown.is_empty() { "no inputs".into() } else { shown.join(", ") },
                 cfg.model,
-                cfg.budget,
+                cfg.start_limit,
                 cfg.job_budget,
                 cfg.role_budget,
                 cfg.out.display()
@@ -342,7 +346,11 @@ impl Record<'_> {
         full["pipeline_blob"] = json!(git(&tool_dir, &["hash-object", &self.pipeline.to_string_lossy()]));
         full["sw_pipeline"] = json!({
             "commit": git(&tool_dir, &["rev-parse", "HEAD"]),
-            "dirty": git(&tool_dir, &["status", "--porcelain"]).map(|s| !s.is_empty()),
+            // Changes to tracked files only: an untracked file (say a pipeline being drafted)
+            // does not change what ran, so it is listed apart.
+            "dirty": git(&tool_dir, &["status", "--porcelain", "--untracked-files=no"]).map(|s| !s.is_empty()),
+            "untracked": git(&tool_dir, &["ls-files", "--others", "--exclude-standard"])
+                .map(|s| s.lines().map(String::from).collect::<Vec<_>>()),
         });
         full["target"] = json!({
             "path": self.origin,
@@ -353,8 +361,8 @@ impl Record<'_> {
         });
         full["settings"] = json!({
             "window": cfg.window,
-            "overhead": cfg.overhead,
-            "budget": cfg.budget,
+            "overhead": cfg.overhead.describe(),
+            "start_limit": cfg.start_limit,
             "role_budget": cfg.role_budget,
             "job_budget": cfg.job_budget,
             "compact_tries": cfg.compact_tries,
