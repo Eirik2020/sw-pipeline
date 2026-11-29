@@ -15,7 +15,9 @@ use std::time::Duration;
 
 const FILE: &str = "entries.tsv";
 const QUERIES: &str = "queries.jsonl";
-const HEADER: &str = "path\tline\tsnippet\tclaim\tcommit\tblock\trun\tadded";
+const HEADER: &str = "path\tline\tlines\tsnippet\tclaim\tcommit\tblock\trun\tadded";
+/// The header of a file without the `lines` column, which is still read.
+const OLD_HEADER: &str = "path\tline\tsnippet\tclaim\tcommit\tblock\trun\tadded";
 const GIT_LIMIT: Duration = Duration::from_secs(120);
 
 /// A cited bullet of a report.
@@ -25,6 +27,8 @@ pub struct Cited {
     pub path: String,
     /// The cited line, counted from 1 (the first one of a range).
     pub line: usize,
+    /// How many lines the cited range covers, 1 for a single line.
+    pub lines: usize,
     /// The code fragments the claim rests on, one per line.
     pub snippet: String,
     /// What the report says about the code.
@@ -38,6 +42,8 @@ pub struct Entry {
     pub path: String,
     /// The line of the first fragment when the entry was added.
     pub line: usize,
+    /// How many lines the cited range covers, 1 for a single line.
+    pub lines: usize,
     /// The code fragments the claim rests on, one per line.
     pub snippet: String,
     /// What is said about the code.
@@ -68,7 +74,7 @@ pub struct AddReport {
     pub found: usize,
     /// New entries.
     pub added: usize,
-    /// Entries that replaced one with the same path, snippet and claim.
+    /// Entries that replaced one with the same path and snippet.
     pub replaced: usize,
     /// Bullets that do not match the code, and were not kept.
     pub rejected: usize,
@@ -96,12 +102,14 @@ pub fn read(wiki: &Path) -> Result<Vec<Entry>, String> {
         return Ok(vec![]);
     }
     let mut lines = text.strip_suffix('\n').unwrap_or(&text).split('\n');
-    if lines.next() != Some(HEADER) {
-        return Err(format!("{}:1: the header is not `{}`", file.display(), HEADER.replace('\t', " ")));
-    }
+    let old = match lines.next() {
+        Some(HEADER) => false,
+        Some(OLD_HEADER) => true,
+        _ => return Err(format!("{}:1: the header is not `{}`", file.display(), HEADER.replace('\t', " "))),
+    };
     lines
         .enumerate()
-        .map(|(i, line)| parse_row(line).map_err(|e| format!("{}:{}: {e}", file.display(), i + 2)))
+        .map(|(i, line)| parse_row(line, old).map_err(|e| format!("{}:{}: {e}", file.display(), i + 2)))
         .collect()
 }
 
@@ -143,15 +151,29 @@ pub fn summary(wiki: &Path, run: &str, entries_at_start: Option<usize>) -> serde
     })
 }
 
-/// One line of `entries.tsv` after the header.
-fn parse_row(line: &str) -> Result<Entry, String> {
-    let fields: Vec<&str> = line.split('\t').collect();
-    let [path, number, snippet, claim, commit, block, run, added] = fields[..] else {
-        return Err(format!("expected 8 fields, found {}", fields.len()));
+/// One line of `entries.tsv` after the header. An `old` row has no `lines` field.
+fn parse_row(line: &str, old: bool) -> Result<Entry, String> {
+    let mut fields: Vec<&str> = line.split('\t').collect();
+    let expected = if old { 8 } else { 9 };
+    let found = fields.len();
+    let wrong = || format!("expected {expected} fields, found {found}");
+    if found != expected {
+        return Err(wrong());
+    }
+    if old {
+        fields.insert(2, "1");
+    }
+    let [path, number, length, snippet, claim, commit, block, run, added] = fields[..] else {
+        return Err(wrong());
     };
     Ok(Entry {
         path: unescape(path)?,
         line: number.parse().map_err(|_| format!("line `{number}` is not a number"))?,
+        lines: length
+            .parse()
+            .ok()
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| format!("lines `{length}` is not a positive number"))?,
         snippet: unescape(snippet)?,
         claim: unescape(claim)?,
         commit: unescape(commit)?,
@@ -168,6 +190,7 @@ fn write(wiki: &Path, entries: &[Entry]) -> Result<(), String> {
         let fields = [
             escape(&e.path),
             e.line.to_string(),
+            e.lines.to_string(),
             escape(&e.snippet),
             escape(&e.claim),
             escape(&e.commit),
@@ -223,7 +246,7 @@ pub fn parse(text: &str) -> Vec<Cited> {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        let Some((path, number, claim)) = citation(line) else { continue };
+        let Some((path, number, length, claim)) = citation(line) else { continue };
         let own = indent(line);
         let block: Vec<&str> = lines[i + 1..]
             .iter()
@@ -236,7 +259,8 @@ pub fn parse(text: &str) -> Vec<Cited> {
             block.iter().flat_map(|l| spans(l)).collect()
         };
         if !fragments.is_empty() {
-            found.push(Cited { path: path.into(), line: number, snippet: fragments.join("\n"), claim: claim.into() });
+            let snippet = fragments.join("\n");
+            found.push(Cited { path: path.into(), line: number, lines: length, snippet, claim: claim.into() });
         }
     }
     found
@@ -246,8 +270,9 @@ fn indent(line: &str) -> usize {
     line.chars().take_while(|c| c.is_whitespace()).count()
 }
 
-/// The path, line and claim of a bullet like `` - `path:N-M`: claim ``.
-fn citation(line: &str) -> Option<(&str, usize, &str)> {
+/// The path, line, length of the range and claim of a bullet like `` - `path:N-M`: claim ``.
+/// A range that ends before it starts has length 1.
+fn citation(line: &str) -> Option<(&str, usize, usize, &str)> {
     let bullet = line.trim_start().strip_prefix("- ")?;
     let ticks = backticks(bullet);
     if ticks == 0 {
@@ -258,16 +283,20 @@ fn citation(line: &str) -> Option<(&str, usize, &str)> {
     let claim = bullet[ticks + close + ticks..].strip_prefix(':')?.trim();
     let (path, range) = cited.rsplit_once(':')?;
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let first = match range.split_once('-') {
-        Some((first, last)) if digits(last) => first,
+    let (first, last) = match range.split_once('-') {
+        Some((first, last)) if digits(last) => (first, Some(last)),
         Some(_) => return None,
-        None => range,
+        None => (range, None),
     };
     if path.is_empty() || path.contains(char::is_whitespace) || !digits(first) || claim.is_empty() {
         return None;
     }
-    let number = first.parse().ok().filter(|&n| n >= 1)?;
-    Some((path, number, claim))
+    let number: usize = first.parse().ok().filter(|&n| n >= 1)?;
+    let length = match last {
+        Some(last) => last.parse::<usize>().ok()?.saturating_sub(number) + 1,
+        None => 1,
+    };
+    Some((path, number, length, claim))
 }
 
 /// How many backticks `s` starts with.
@@ -373,21 +402,24 @@ fn root_and_head(dir: &Path) -> Result<(PathBuf, String), String> {
 }
 
 /// Keeps the cited facts of `report` that match the code of the repository `repo` is in. A fact
-/// with the same path, snippet and claim as an entry replaces it.
+/// with the same path and snippet as an entry replaces it, and of several such facts in a report
+/// the last one wins.
 pub fn add(wiki: &Path, repo: &Path, report: &str, block: &str, run: &str) -> Result<AddReport, String> {
     // Read first, so that a malformed file fails here and is never overwritten.
     let mut entries = read(wiki)?;
     let (root, head) = root_and_head(repo)?;
-    let cited = parse(report);
+    let mut cited = parse(report);
     let mut done = AddReport { found: cited.len(), added: 0, replaced: 0, rejected: 0 };
+    // Keep the last bullet of each location, in the order of the report.
     let mut seen = HashSet::new();
+    cited.reverse();
+    cited.retain(|c| seen.insert((c.path.clone(), c.snippet.clone())));
+    cited.reverse();
     for c in cited {
-        if !seen.insert((c.path.clone(), c.snippet.clone(), c.claim.clone())) {
-            continue;
-        }
         let mut entry = Entry {
             path: c.path,
             line: c.line,
+            lines: c.lines,
             snippet: c.snippet,
             claim: c.claim,
             commit: head.clone(),
@@ -400,10 +432,13 @@ pub fn add(wiki: &Path, repo: &Path, report: &str, block: &str, run: &str) -> Re
             continue;
         };
         entry.line = line;
-        let same = |e: &&mut Entry| e.path == entry.path && e.snippet == entry.snippet && e.claim == entry.claim;
-        match entries.iter_mut().find(same) {
-            Some(old) => {
-                *old = entry;
+        // An older file may hold the location more than once: all of those go.
+        let same = |e: &Entry| e.path == entry.path && e.snippet == entry.snippet;
+        let at = entries.iter().position(same);
+        entries.retain(|e| !same(e));
+        match at {
+            Some(at) => {
+                entries.insert(at, entry);
                 done.replaced += 1;
             }
             None => {
@@ -505,7 +540,11 @@ pub fn query(wiki: &Path, repo: &Path, q: &Query, run: Option<&str>, block: Opti
                     lines.push(format!("## {}", e.path));
                     group = Some(e.path.as_str());
                 }
-                lines.push(format!("L{line}: {}", collapse(&e.claim)));
+                let range = match e.lines {
+                    1 => format!("L{line}"),
+                    n => format!("L{line}-{}", line.saturating_add(n - 1)),
+                };
+                lines.push(format!("{range}: {}", collapse(&e.claim)));
                 let fragments = e.snippet.split('\n').map(collapse).filter(|f| !f.is_empty());
                 lines.extend(fragments.map(|f| format!("  {}", code(&f))));
             }
@@ -592,6 +631,7 @@ mod tests {
         Entry {
             path: path.into(),
             line,
+            lines: 1,
             snippet: snippet.into(),
             claim: "claim".into(),
             commit: "abc".into(),
@@ -619,6 +659,7 @@ mod tests {
         assert_eq!(found.len(), 3);
         assert!(found.iter().all(|c| c.path == "src/lib.rs"));
         assert_eq!(found.iter().map(|c| c.line).collect::<Vec<_>>(), [7, 16, 120]);
+        assert_eq!(found.iter().map(|c| c.lines).collect::<Vec<_>>(), [1, 15, 1]);
         assert_eq!(
             found.iter().map(|c| c.claim.as_str()).collect::<Vec<_>>(),
             ["`Counts` holds the three totals.", "`count` walks the bytes once.", "`format_row` builds one output row."]
@@ -644,6 +685,12 @@ mod tests {
             assert!(parse(bad).is_empty(), "{bad}");
         }
         assert_eq!(parse("- `a.rs:1`: uses `x`")[0].snippet, "x");
+        let range = |cited: &str| {
+            let c = &parse(&format!("- `{cited}`: uses `x`"))[0];
+            (c.line, c.lines)
+        };
+        assert_eq!(range("a.rs:10-14"), (10, 5));
+        assert_eq!(range("a.rs:30-16"), (30, 1));
         assert_eq!(parse("- `a.rs:1`: c\n  `` a `b` c `` and `unmatched")[0].snippet, "a `b` c");
         let nested = parse("- `a.rs:1`: parent\n  `one`\n  - `b.rs:2`: child\n    `two`\n");
         assert_eq!(nested.len(), 2);
@@ -655,6 +702,7 @@ mod tests {
         let wiki = folder("escape");
         let mut odd = entry("a\tb.rs", 3, "one\ntwo\t\\three \\t four\\");
         odd.claim = "line\nbreak \\n\r".into();
+        odd.lines = 4;
         let entries = vec![odd, entry("b.rs", 1, "x")];
         write(&wiki, &entries).unwrap();
         assert_eq!(read(&wiki).unwrap(), entries);
@@ -667,7 +715,7 @@ mod tests {
     fn a_malformed_file_names_the_line() {
         let wiki = folder("malformed");
         assert!(read(&wiki).unwrap().is_empty());
-        let text = format!("{HEADER}\na\t1\tx\tc\th\tb\tr\t2\na\t1\tx\tc\th\tb\tr\n");
+        let text = format!("{HEADER}\na\t1\t1\tx\tc\th\tb\tr\t2\na\t1\t1\tx\tc\th\tb\tr\n");
         fs::write(wiki.join(FILE), &text).unwrap();
         let error = read(&wiki).unwrap_err();
         assert!(error.contains("entries.tsv:3"), "{error}");
@@ -709,6 +757,50 @@ mod tests {
         assert_eq!(entries.len(), 1);
         let e = &entries[0];
         assert_eq!((e.commit.as_str(), e.line, e.block.as_str(), e.run.as_str()), (head.as_str(), 2, "plan", "run-2"));
+    }
+
+    #[test]
+    fn the_newest_claim_of_a_location_wins() {
+        let (repo, wiki) = (folder("newest-repo"), folder("newest-wiki"));
+        run_git(&repo, &["init", "-q"]);
+        commit(&repo, "a.rs", "fn a() {}\n");
+        // Two entries for one location, as an older version kept them.
+        write(&wiki, &[claimed("a.rs", 1, "fn a()", "one"), claimed("a.rs", 1, "fn a()", "two")]).unwrap();
+        let report = "- `a.rs:1`: three\n  `fn a()`\n- `a.rs:1`: four\n  `fn a()`\n";
+        let done = add(&wiki, &repo, report, "research", "run-2").unwrap();
+        assert_eq!(done, AddReport { found: 2, added: 0, replaced: 1, rejected: 0 });
+        let entries = read(&wiki).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].claim, "four");
+    }
+
+    #[test]
+    fn a_range_survives_a_move() {
+        let (repo, wiki) = (folder("range-repo"), folder("range-wiki"));
+        run_git(&repo, &["init", "-q"]);
+        let code = "fn a() {\n    one();\n    two();\n    three();\n}\n";
+        commit(&repo, "a.rs", code);
+        add(&wiki, &repo, "- `a.rs:1-5`: a calls three\n  `fn a()`\n", "research", "run-1").unwrap();
+        assert_eq!(read(&wiki).unwrap()[0].lines, 5);
+        fs::write(repo.join("a.rs"), format!("// a\n// b\n{code}")).unwrap();
+        assert_eq!(ask(&wiki, &repo, &["three"], &[], QUERY_LIMIT), "## a.rs\nL3-7: a calls three\n  `fn a()`");
+        assert_eq!(read(&wiki).unwrap()[0].lines, 5);
+    }
+
+    #[test]
+    fn an_old_file_is_read_and_rewritten() {
+        let (repo, wiki) = (folder("old-repo"), folder("old-wiki"));
+        run_git(&repo, &["init", "-q"]);
+        commit(&repo, "a.rs", "fn a() {}\nfn b() {}\n");
+        fs::write(wiki.join(FILE), format!("{OLD_HEADER}\na.rs\t1\tfn a()\tc\th\tb\tr\t2\n")).unwrap();
+        let old = read(&wiki).unwrap();
+        assert_eq!((old.len(), old[0].lines), (1, 1));
+        add(&wiki, &repo, "- `a.rs:2`: b\n  `fn b()`\n", "research", "run-1").unwrap();
+        let text = fs::read_to_string(wiki.join(FILE)).unwrap();
+        assert_eq!(text.lines().next(), Some(HEADER));
+        assert!(text.lines().all(|l| l.split('\t').count() == 9), "{text}");
+        let snippets: Vec<String> = read(&wiki).unwrap().into_iter().map(|e| e.snippet).collect();
+        assert_eq!(snippets, ["fn a()", "fn b()"]);
     }
 
     #[test]
@@ -809,6 +901,14 @@ mod tests {
             ask(&wiki, &repo, &["rs"], &[], QUERY_LIMIT),
             "## a.rs\nL1: a and a tick.\n  `fn a()`\n  ``let t = '`';``\n  `` ` ``\nL3: S exists.\n  `struct S;`\n\n## b.rs\nL3: b is here.\n  `fn b()`"
         );
+    }
+
+    #[test]
+    fn a_range_is_shown_from_its_current_line() {
+        let ranged = Entry { lines: 5, ..entry("a.rs", 2, "ten") };
+        let code = format!("{}ten\n", "x\n".repeat(9));
+        let (repo, wiki) = stocked("shown-range", &[("a.rs", &code)], &[ranged]);
+        assert_eq!(ask(&wiki, &repo, &["claim"], &[], QUERY_LIMIT), "## a.rs\nL10-14: claim\n  `ten`");
     }
 
     #[test]

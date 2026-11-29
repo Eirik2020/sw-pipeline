@@ -190,17 +190,17 @@ To compare runs with and without the wiki, run with `ISSUE2PR_WIKI=off`: the two
   It loops with `for &b in data {`.
 ```
 
-The citation is `path:line` or `path:line-line`, followed by `:` and the claim. A bullet with no indented lines uses the backticked pieces of the claim; a bullet with no code at all is not kept. A fact is valid while every piece is still in the cited file, wherever it is and however the whitespace changed. A fact that is stale when added is rejected, and one with the same path, snippet and claim as an entry replaces it. The counts go to stderr. `ISSUE2PR_BLOCK` and `ISSUE2PR_RUN`, when set, are recorded as the block and run that reported the facts; the runner sets them for every block.
+The citation is `path:line` or `path:line-line`, followed by `:` and the claim. A bullet with no indented lines uses the backticked pieces of the claim; a bullet with no code at all is not kept. A fact is valid while every piece is still in the cited file, wherever it is and however the whitespace changed. A fact that is stale when added is rejected. There is one entry per path and code: a fact with the same path and snippet as an entry replaces it, so the newest claim wins, and of several such bullets in one report the last wins. The length of the cited range is kept (1 for `path:line` or a range that ends before it starts). The counts go to stderr. `ISSUE2PR_BLOCK` and `ISSUE2PR_RUN`, when set, are recorded as the block and run that reported the facts; the runner sets them for every block.
 
 `wiki prune` removes the entries that are stale and whose commit is in `HEAD`. Stale entries from other commits, such as unmerged branches, are kept. All three commands check the files as they are on disk, uncommitted changes included. Nothing locks the file, so two `add` runs at the same time can lose entries.
 
-`wiki query` is how agents read the wiki: a service block that allows `Bash(issue2pr wiki query:*)` gives an agent the command as a tool. It shows only valid entries, each at the line where its code is now, grouped by file and sorted by path and line:
+`wiki query` is how agents read the wiki: a service block that allows `Bash(issue2pr wiki query:*)` gives an agent the command as a tool. It shows only valid entries, each at the line where its code is now, grouped by file and sorted by path and line. An entry covering more than one line shows as `L<start>-<end>`, where the end is the current start plus the length minus 1:
 
 ```
 ## src/lib.rs
 L7: `Counts` holds one input's counts and derives `Default`.
   `pub struct Counts { pub lines: usize, pub words: usize, pub bytes: usize, }`
-L120: `format_row` accepts any number of columns.
+L120-134: `format_row` accepts any number of columns.
   `pub fn format_row(values: &[usize], width: usize, name: Option<&str>) -> String`
 ```
 
@@ -212,12 +212,15 @@ The entries are in `entries.tsv`: a header line, then one line per entry with th
 |---|---|
 | `path` | The cited file, relative to the repository root |
 | `line` | The line of the first piece of code when the entry was added |
+| `lines` | The length of the cited range, 1 for a single line |
 | `snippet` | The pieces of code, one per line |
 | `claim` | What is said about the code |
 | `commit` | `HEAD` when the entry was added |
 | `block` | `ISSUE2PR_BLOCK` |
 | `run` | `ISSUE2PR_RUN` |
 | `added` | Time added, in milliseconds since the Unix epoch |
+
+A file with the old eight columns (no `lines`) is still read, each row counting as 1 line, and the next write uses nine columns.
 
 Each query appends one JSON object to `queries.jsonl` in the same folder, so that runs can measure whether the wiki is used. Nothing is logged when the wiki is off or its folder does not exist. A query that cannot be logged is still answered, with a warning on stderr.
 
