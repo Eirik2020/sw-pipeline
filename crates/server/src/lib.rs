@@ -9,6 +9,9 @@
 //!   POST /api/validate            validate a pipeline without saving
 //!   GET  /api/chart?file=PATH     Mermaid flowchart of a saved pipeline
 //!   GET  /api/skills              skill names available to agent blocks
+//!   GET  /api/library             saved blocks: [{"name", "pipeline"}], each a fragment of blocks and lines
+//!   PUT  /api/library/NAME        save a fragment under NAME (letters, digits, - and _)
+//!   DELETE /api/library/NAME      remove it
 //!   POST /api/runs                start a run: {"issue": 7, "repo": "/path", "file": "PATH"}
 //!
 //! PATH is a `.toml` file anywhere on this machine: absolute, or relative to the folder of the
@@ -22,7 +25,7 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::response::sse::{Event, Sse};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::stream::{self, Stream};
 use pipeline::{chart, validate, Pipeline};
@@ -62,6 +65,8 @@ pub struct Options {
     pub pipeline: PathBuf,
     /// Folder of skills that agent blocks can load.
     pub skills: PathBuf,
+    /// Folder of saved blocks that can be inserted into any pipeline.
+    pub library: PathBuf,
     /// Folder of a built frontend to serve next to the API, if any.
     pub web: Option<PathBuf>,
     /// Port on 127.0.0.1. Zero picks a free one.
@@ -77,6 +82,7 @@ impl Options {
         Options {
             pipeline: root.join("pipelines/issue2pr.toml"),
             skills: root.join("skills"),
+            library: root.join("library"),
             web: built.join("index.html").is_file().then_some(built),
             port: 8787,
             picker: None,
@@ -87,6 +93,7 @@ impl Options {
 struct App {
     pipeline: PathBuf,
     skills: PathBuf,
+    library: PathBuf,
     picker: Option<Picker>,
     runs: Mutex<HashMap<u64, Arc<Run>>>,
     next: Mutex<u64>,
@@ -303,6 +310,64 @@ async fn get_skills(State(app): State<Shared>) -> Json<Vec<String>> {
     Json(names)
 }
 
+#[derive(Serialize)]
+struct Saved {
+    name: String,
+    pipeline: Pipeline,
+}
+
+/// The file of a library entry. Names are plain, so an entry cannot land outside the library.
+fn library_file(app: &App, name: &str) -> Result<PathBuf, ApiError> {
+    let plain = !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if !plain {
+        return Err(bad(format!("\"{name}\" is not a valid name: use letters, digits, - and _")));
+    }
+    Ok(app.library.join(format!("{name}.toml")))
+}
+
+async fn get_library(State(app): State<Shared>) -> Json<Vec<Saved>> {
+    let mut saved: Vec<Saved> = std::fs::read_dir(&app.library)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let name = path.file_stem()?.to_string_lossy().into_owned();
+            if path.extension()? != "toml" {
+                return None;
+            }
+            let pipeline = Pipeline::from_toml(&std::fs::read_to_string(&path).ok()?).ok()?;
+            Some(Saved { name, pipeline })
+        })
+        .collect();
+    saved.sort_by(|a, b| a.name.cmp(&b.name));
+    Json(saved)
+}
+
+async fn put_library(
+    State(app): State<Shared>,
+    UrlPath(name): UrlPath<String>,
+    Json(p): Json<Pipeline>,
+) -> Result<StatusCode, ApiError> {
+    let file = library_file(&app, &name)?;
+    if p.blocks.is_empty() {
+        return Err(bad("nothing to save: the selection has no blocks"));
+    }
+    std::fs::create_dir_all(&app.library).map_err(bad)?;
+    std::fs::write(file, p.to_toml()).map_err(bad)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_library(
+    State(app): State<Shared>,
+    UrlPath(name): UrlPath<String>,
+) -> Result<StatusCode, ApiError> {
+    std::fs::remove_file(library_file(&app, &name)?)
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("cannot remove \"{name}\": {e}")))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 fn cli_binary() -> PathBuf {
     let exe = std::env::current_exe().expect("own path");
     exe.with_file_name(format!("issue2pr{}", std::env::consts::EXE_SUFFIX))
@@ -398,6 +463,7 @@ pub async fn start(opts: Options) -> std::io::Result<(SocketAddr, JoinHandle<()>
     let app = Arc::new(App {
         pipeline,
         skills: opts.skills,
+        library: opts.library,
         picker: opts.picker,
         runs: Mutex::new(HashMap::new()),
         next: Mutex::new(0),
@@ -410,6 +476,8 @@ pub async fn start(opts: Options) -> std::io::Result<(SocketAddr, JoinHandle<()>
         .route("/api/validate", post(post_validate))
         .route("/api/chart", get(get_chart))
         .route("/api/skills", get(get_skills))
+        .route("/api/library", get(get_library))
+        .route("/api/library/:name", put(put_library).delete(delete_library))
         .route("/api/runs", post(start_run))
         .route("/api/runs/:id/events", get(run_events))
         .layer(middleware::from_fn(local_only))

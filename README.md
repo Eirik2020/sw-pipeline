@@ -17,6 +17,7 @@ See [docs/design.md](docs/design.md) for the decisions behind it.
 | `crates/desktop` | `sw-pipeline`: a window around the web editor, plus system file dialogs. Optional: not built by a plain `cargo build`. |
 | `web/` | React Flow editor. It talks only to the server's API, so it can be replaced. |
 | `skills/` | Skills that agent blocks load. |
+| `library/` | Saved blocks for reuse, written by the editor. |
 
 ## Model
 
@@ -62,6 +63,8 @@ Start it on another pipeline file:
 ```
 
 New, Open, Save and Save as work like in any desktop program: Open and Save as use the system file dialogs, and a pipeline can live in any folder as a `.toml` file. The window title shows the open file. Select a block or a line and press Delete or Backspace to remove it. Ctrl+S saves.
+
+To reuse blocks, select one or more (Ctrl+click adds to the selection) and press "To library". The blocks, and the lines between them, are saved under a name in the `library/` folder as a `.toml` file. "Saved" in the toolstrip inserts a copy into whatever pipeline is open. The copy is independent: editing it does not change the library entry.
 
 Editor in a browser tab instead, with no extra packages. The file dialogs are then drawn in the page, and browse the folders of the machine the server runs on:
 ```
