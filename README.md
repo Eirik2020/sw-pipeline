@@ -187,6 +187,21 @@ Each run also appends one line to `<runs>/runs.jsonl`. Two commands read it:
 
 `report` prints a table of the last runs (`--last N`, `--json`): result, time, turns per agent, peak context, estimate-to-real ratio, permission denials, compactions and feedback rounds, diff, tests and the PR, with averages below. `harvest` asks `gh` for the current state of each run's PR and saves it as `pr.json` in the run folder: open, merged or closed, merge time, reviews, comments, commits and CI checks. Merged and closed PRs are skipped unless `--all` is given. `report` shows what `harvest` found.
 
+### Analysis
+
+```
+./target/release/issue2pr analyze
+```
+
+`analyze` goes deeper than `report`, from the run folders themselves (`run.json`, `events.jsonl`, each agent's transcript and the context files), and runs by itself at the end of every run, so the analysis never goes stale. It writes `analysis.json` in each run folder and a cross-run `analysis.md` in the runs folder (`--stdout` prints it, `--json` prints the per-run data). Because it only reads what runs left, improving the analysis and running it again updates every old run too. It covers:
+
+- **Time and tokens per stage and per tool call**: each call is classified as read, edit, build/test, vcs, github, scratch or other, with its time and the context tokens its result added to the next request (the growth between two requests, less the model's output, spread over that request's tool results by length).
+- **Waste**: calls that were denied, failed (except expected ones, such as `gh pr view` before a PR exists), re-read a file with no edit in between, or repeated a command with no edit in between.
+- **Context between agents**: what each agent was given (by source package), its starting and peak context, what it sent on, the estimated against the real starting context, and how much of the research the plan used (research `path:line` citations whose lines the plan refers to, cited files and code spans found again in the plan, and files the planner re-read).
+- **Friction**: every denied or failed call with its cause (compound command, shell variable, quoting check, not allowlisted, non-zero exit).
+- **Plan against outcome**: files changed but not planned and planned but not changed, the plan's steps against the implementer's report, and whether the tests the plan names appear in the diff (read from the target repository, or the factory's `repos/` copy of it).
+- **Before and after**: consecutive runs where an agent's skill, prompt or tool set changed, and repeats with the same inputs and configuration, which show the noise. With a handful of runs these are anecdotes, not statistics.
+
 Claude Code's own OpenTelemetry export can be switched on as well: with `ISSUE2PR_OTEL_ENDPOINT` set to an OTLP collector (for example `http://localhost:4317`), every agent call sends Claude Code's metrics and events there. Each one is tagged with `issue2pr.run`, `issue2pr.block` and `issue2pr.call`, which also happens when `CLAUDE_CODE_ENABLE_TELEMETRY=1` is set by hand.
 
 ## Tests

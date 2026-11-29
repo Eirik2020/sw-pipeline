@@ -10,6 +10,13 @@ fn runs(root: &Path) -> Vec<Value> {
     text.lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .map(|mut r| {
+            // Run folders may have moved (from ~/.issue2pr into the factory): prefer the one here.
+            if let Some(name) = r["run"].as_str() {
+                let here = root.join(name);
+                if here.is_dir() {
+                    r["dir"] = Value::String(here.to_string_lossy().into_owned());
+                }
+            }
             if let Some(dir) = r["dir"].as_str() {
                 if let Some(pr) = fs::read_to_string(Path::new(dir).join("pr.json"))
                     .ok()

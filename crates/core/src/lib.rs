@@ -1,6 +1,7 @@
 //! Pipeline model, validation, chart export and the headless runner.
 //! No UI code lives here: the CLI and the HTTP server both build on this crate.
 
+pub mod analysis;
 pub mod chart;
 pub mod claude_files;
 pub mod factory;

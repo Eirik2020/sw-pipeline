@@ -7,7 +7,7 @@ use pipeline::run::{run, Cfg};
 use pipeline::telemetry::{self, now_ms, Telemetry};
 use serde_json::json;
 use pipeline::workspace::{self, Workspace};
-use pipeline::{chart, signature, subsystem, validate, Pipeline};
+use pipeline::{analysis, chart, signature, subsystem, validate, Pipeline};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -22,6 +22,8 @@ const USAGE: &str = "usage:
   issue2pr validate                            check the pipeline file
   issue2pr report [--last N] [--json]          table of recorded runs (default: last 20)
   issue2pr harvest [--all]                     fetch the state of each run's PR with gh
+  issue2pr analyze [--json] [--stdout]         analyse every run folder: writes <run>/analysis.json
+                                               and runs/analysis.md (also done after each run)
 A pipeline is called like a function: each start block is an input, given by position or as
 --NAME VALUE (or --NAME=VALUE), and each pass block is an output.
 options:
@@ -322,6 +324,20 @@ fn main() {
             }
             print!("{}", report::report(&out_root(), last, as_json));
         }
+        Some("analyze") => {
+            let root = out_root();
+            let (runs, skipped) = analysis::analyze_all(&root);
+            let md = analysis::report(&runs, &skipped);
+            let path = root.join("analysis.md");
+            fs::write(&path, &md).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+            if args[1..].iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string_pretty(&runs).unwrap_or_default());
+            } else if args[1..].iter().any(|a| a == "--stdout") {
+                print!("{md}");
+            } else {
+                println!("analysed {} run(s), {} skipped: {}", runs.len(), skipped.len(), path.display());
+            }
+        }
         Some("harvest") => {
             let all = args[1..].iter().any(|a| a == "--all");
             print!("{}", report::harvest(&out_root(), all).unwrap_or_else(|e| die(&e)));
@@ -429,6 +445,12 @@ impl Record<'_> {
         }
         if let Err(e) = telemetry::append_line(&cfg.root.parent().unwrap_or(Path::new(".")).join("runs.jsonl"), &line) {
             telemetry::log(&format!("could not append to runs.jsonl: {e}"));
+        }
+        // Keep the analysis current without anyone having to run it.
+        let root = cfg.root.parent().unwrap_or(Path::new("."));
+        let (runs, skipped) = analysis::analyze_all(root);
+        if let Err(e) = fs::write(root.join("analysis.md"), analysis::report(&runs, &skipped)) {
+            telemetry::log(&format!("could not write analysis.md: {e}"));
         }
         telemetry::log(&format!(
             "recorded: {} agent calls, {} turns, peak context {}, {} permission denials, run.json in {}",
