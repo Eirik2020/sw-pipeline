@@ -1,0 +1,295 @@
+[[block]]
+id = "issue"
+kind = "start"
+x = 0
+y = 180
+ports = [{ name = "run", dir = "out", type = "context" }]
+
+[[block]]
+id = "fetch-issue"
+kind = "step"
+command = ["gh", "issue", "view", "{issue}", "--json", "number,title,body,url"]
+x = 160
+y = 160
+ports = [
+  { name = "run", dir = "in", type = "context" },
+  { name = "issue", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+]
+
+[[block]]
+id = "architect"
+kind = "agent"
+role = "Map and, where needed, expand this repository's architecture for the issue in your input context, using researcher and concept subagents."
+skills = ["architect"]
+x = 440
+y = 280
+ports = [
+  { name = "issue", dir = "in", type = "context" },
+  { name = "architecture", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+  { name = "repo", dir = "out", type = "transaction" },
+  { name = "wiki", dir = "out", type = "transaction" },
+  { name = "adr", dir = "out", type = "transaction" },
+  { name = "subagents", dir = "out", type = "transaction" },
+]
+
+[[block]]
+id = "wiki-architect"
+kind = "step"
+command = ["issue2pr", "wiki", "add"]
+x = 720
+y = 280
+ports = [
+  { name = "report", dir = "in", type = "context" },
+  { name = "architecture", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+]
+
+[[block]]
+id = "adr-gate"
+kind = "function"
+source = "functions/adr-gate.rs"
+x = 960
+y = 280
+ports = [
+  { name = "architecture", dir = "in", type = "context" },
+  { name = "out", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+]
+
+[[block]]
+id = "plan"
+kind = "agent"
+role = "Make an implementation plan for the issue in your input context. Follow the architecture and the decisions it lists; it is your research."
+skills = ["planner"]
+x = 1200
+y = 180
+ports = [
+  { name = "issue", dir = "in", type = "context" },
+  { name = "architecture", dir = "in", type = "context" },
+  { name = "plan", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+  { name = "repo", dir = "out", type = "transaction" },
+  { name = "wiki", dir = "out", type = "transaction" },
+  { name = "adr", dir = "out", type = "transaction" },
+]
+
+[[block]]
+id = "implement"
+kind = "agent"
+role = "Implement the plan for the issue in your input context on branch issue-{issue}, then open a pull request that closes #{issue}."
+skills = ["implementer"]
+x = 1480
+y = 180
+ports = [
+  { name = "issue", dir = "in", type = "context" },
+  { name = "plan", dir = "in", type = "context" },
+  { name = "log", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+  { name = "repo", dir = "out", type = "transaction" },
+  { name = "edit", dir = "out", type = "transaction" },
+  { name = "github", dir = "out", type = "transaction" },
+]
+
+[[block]]
+id = "wiki-implement"
+kind = "step"
+command = ["issue2pr", "wiki", "add"]
+x = 1760
+y = 180
+ports = [
+  { name = "report", dir = "in", type = "context" },
+  { name = "log", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+]
+
+[[block]]
+id = "verify-pr"
+kind = "step"
+command = ["gh", "pr", "view", "issue-{issue}", "--json", "url", "-q", ".url"]
+x = 2040
+y = 180
+ports = [
+  { name = "after", dir = "in", type = "context" },
+  { name = "url", dir = "out", type = "context" },
+  { name = "fail", dir = "out", type = "error" },
+]
+
+[[block]]
+id = "pr"
+kind = "pass"
+x = 2320
+y = 200
+ports = [{ name = "in", dir = "in", type = "context" }]
+
+[[block]]
+id = "fail"
+kind = "fail"
+x = 2320
+y = 420
+ports = [{ name = "in", dir = "in", type = "error" }]
+
+[[block]]
+id = "subagents"
+kind = "service"
+tools = ["Agent"]
+x = 300
+y = -160
+ports = [{ name = "requests", dir = "in", type = "transaction" }]
+
+[[block]]
+id = "wiki"
+kind = "service"
+tools = ["Bash(issue2pr wiki query:*)"]
+x = 600
+y = -160
+ports = [{ name = "requests", dir = "in", type = "transaction" }]
+
+[[block]]
+id = "repo-read"
+kind = "service"
+tools = ["Read", "Grep", "Glob"]
+x = 900
+y = -160
+ports = [{ name = "requests", dir = "in", type = "transaction" }]
+
+[[block]]
+id = "repo-write"
+kind = "service"
+tools = ["Edit", "Write", "Bash(git:*)", "Bash(cargo:*)"]
+x = 1480
+y = -160
+ports = [{ name = "requests", dir = "in", type = "transaction" }]
+
+[[block]]
+id = "github-pr"
+kind = "service"
+tools = ["Bash(gh pr create:*)", "Bash(gh pr view:*)"]
+x = 1760
+y = -160
+ports = [{ name = "requests", dir = "in", type = "transaction" }]
+
+[[line]]
+from = "issue.run"
+to = "fetch-issue.run"
+
+[[line]]
+from = "fetch-issue.issue"
+to = "architect.issue"
+
+[[line]]
+from = "architect.architecture"
+to = "wiki-architect.report"
+
+[[line]]
+from = "wiki-architect.architecture"
+to = "adr-gate.architecture"
+
+[[line]]
+from = "fetch-issue.issue"
+to = "plan.issue"
+
+[[line]]
+from = "adr-gate.out"
+to = "plan.architecture"
+
+[[line]]
+from = "fetch-issue.issue"
+to = "implement.issue"
+
+[[line]]
+from = "plan.plan"
+to = "implement.plan"
+
+[[line]]
+from = "implement.log"
+to = "wiki-implement.report"
+
+[[line]]
+from = "wiki-implement.log"
+to = "verify-pr.after"
+
+[[line]]
+from = "verify-pr.url"
+to = "pr.in"
+
+[[line]]
+from = "architect.subagents"
+to = "subagents.requests"
+
+[[line]]
+from = "architect.wiki"
+to = "wiki.requests"
+
+[[line]]
+from = "plan.wiki"
+to = "wiki.requests"
+
+[[line]]
+from = "architect.repo"
+to = "repo-read.requests"
+
+[[line]]
+from = "plan.repo"
+to = "repo-read.requests"
+
+[[line]]
+from = "implement.repo"
+to = "repo-read.requests"
+
+[[line]]
+from = "implement.edit"
+to = "repo-write.requests"
+
+[[line]]
+from = "implement.github"
+to = "github-pr.requests"
+
+[[line]]
+from = "fetch-issue.fail"
+to = "fail.in"
+
+[[line]]
+from = "architect.fail"
+to = "fail.in"
+
+[[line]]
+from = "wiki-architect.fail"
+to = "fail.in"
+
+[[line]]
+from = "adr-gate.fail"
+to = "fail.in"
+
+[[line]]
+from = "plan.fail"
+to = "fail.in"
+
+[[line]]
+from = "implement.fail"
+to = "fail.in"
+
+[[line]]
+from = "wiki-implement.fail"
+to = "fail.in"
+
+[[line]]
+from = "verify-pr.fail"
+to = "fail.in"
+
+[[block]]
+id = "adr"
+kind = "service"
+tools = ["Bash(issue2pr adr query:*)"]
+x = 1200
+y = -160
+ports = [{ name = "requests", dir = "in", type = "transaction" }]
+
+[[line]]
+from = "architect.adr"
+to = "adr.requests"
+
+[[line]]
+from = "plan.adr"
+to = "adr.requests"

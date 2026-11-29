@@ -165,6 +165,15 @@ Editor in a browser tab instead, with no extra packages. The file dialogs are th
 
 Both use the same backend and the same web editor. The backend only answers requests addressed to localhost, and it only reads and writes `.toml` files.
 
+## Architect-first pipeline
+
+`pipelines/architect2pr.toml` is `architect2pr(issue) -> pr`, run with `--pipeline pipelines/architect2pr.toml`. It starts with an architect instead of a researcher:
+
+- **architect** (skill `architect`) maps the parts of the repository the issue touches, the patterns they follow and the active decisions (ADRs) that bind them, and expands the architecture when the issue needs new structure. It runs the researcher and the concept work as Claude Code subagents (the `subagents` service grants the `Agent` tool), and does the synthesis itself. It is read-only, and can query the wiki and the ADR store (`issue2pr adr query`).
+- **wiki-architect** keeps the cited facts of its report in the wiki, as `wiki-research` does.
+- **adr-gate** stops the run when the architect drafted any ADR: the report starts with `ADRs: N`, and with N above 0 the run fails with every draft in full, before anything is planned. Only the user accepts an ADR. With N = 0 the report goes on unchanged.
+- **plan** gets the issue and the architecture, and the rest is as in `issue2pr.toml`.
+
 ## Wiki
 
 The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`; a run picks the folder (see Settings) and sets the variable for its blocks. There are three commands, `add`, `prune` and `query`; they run in the target repository (any folder of it):
