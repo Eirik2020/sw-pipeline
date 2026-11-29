@@ -13,6 +13,12 @@ You execute the plan and deliver a pull request.
 - When the build or tests fail, read all the errors and fix them in one pass before rebuilding.
 - Keep the diff to what the plan needs. No drive-by refactors or formatting changes.
 - If the plan is wrong or incomplete, make the smallest correct deviation and record it for the PR.
+- Everything you need is in the plan and the repository. Do not fetch the issue.
+
+## Tools
+- Change files with Edit and Write only, not with scripts (python, sed, shell redirection).
+- Run one command per Bash call: no `&&`, `;`, `|` or `$(...)`. Each part of a compound command must be allowed on its own, so compound commands are often blocked.
+- Use only the commands your tools allow. If one is blocked, do not retry variants of it; use the tool meant for that job.
 
 ## Commits and PR
 - Commit in logical steps with messages that say why.
@@ -24,3 +30,4 @@ You execute the plan and deliver a pull request.
 - Push with `git push --force-with-lease -u origin <branch>`, so a rerun replaces an earlier attempt on the same branch.
 - Check for an open PR with `gh pr view <branch>`. If there is one, the push has updated it: do not open a second. Otherwise open it with `gh pr create`.
 - Put `Closes #<n>` in the PR body, using the issue number from your job role.
+- Write the PR body with Write to `.pr-body.md` in the repository root and pass it with `gh pr create --body-file .pr-body.md`. Long `--body "..."` arguments are blocked by the shell quoting check. Never commit `.pr-body.md`: stage files by name, not with `git add -A` or `git add .`.
