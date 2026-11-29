@@ -15,8 +15,8 @@ use std::path::Path;
 pub const READ_ONLY_DEFAULT: usize = 7_000;
 /// Agents with Edit, Write or Bash measured about 10k.
 pub const WRITE_DEFAULT: usize = 11_000;
-/// Measured overhead is raised by this share, so that the start check errs on the safe side.
-const MARGIN: f64 = 0.10;
+/// Measured overhead is raised by this many percent, so that the start check errs on the safe side.
+const MARGIN_PCT: usize = 10;
 /// Measurements from this many of the newest runs are used.
 const RUNS: usize = 20;
 
@@ -70,7 +70,7 @@ impl Overhead {
             .map(|e| e.path().join("events.jsonl"))
             .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
             .collect();
-        runs.sort_by(|a, b| b.0.cmp(&a.0));
+        runs.sort_by_key(|r| std::cmp::Reverse(r.0));
         let mut o = Overhead::default();
         for (_, events) in runs.into_iter().take(RUNS) {
             for line in fs::read_to_string(&events).unwrap_or_default().lines() {
@@ -107,7 +107,7 @@ impl Overhead {
             let mut s = samples.clone();
             s.sort_unstable();
             let median = s[s.len() / 2];
-            return (((median as f64) * (1.0 + MARGIN)).ceil() as usize, Source::Measured(s.len()));
+            return ((median * (100 + MARGIN_PCT)).div_ceil(100), Source::Measured(s.len()));
         }
         let read_only = tool_names(tools).iter().all(|t| READ_ONLY.contains(&t.as_str()));
         (if read_only { READ_ONLY_DEFAULT } else { WRITE_DEFAULT }, Source::Default)

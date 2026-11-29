@@ -209,7 +209,7 @@ cd web && SMOKE_URL=http://127.0.0.1:8787 node smoke.cjs
 | `ISSUE2PR_MODEL` | `sonnet` | Model for every agent |
 | `ISSUE2PR_WINDOW` | 1000000 | Context window in tokens |
 | `ISSUE2PR_RATIO` | 0.4 | Maximum share of the window occupied at the start of a task |
-| `ISSUE2PR_OVERHEAD` | 15000 | Claude's system prompt and tools. Measured on sonnet with `--tools`: about 6.5k for a read-only agent and 11k with Bash, Edit and Write. `est_vs_real` in the telemetry shows how far off it is |
+| `ISSUE2PR_OVERHEAD` | measured | Claude's own system prompt and tools, in tokens. Unset, it is learned per tool set from the last 20 runs under `ISSUE2PR_OUT` (median of real first-request context minus the estimated pipeline text, plus 10%), with defaults of 7000 for read-only agents and 11000 for agents with Edit, Write or Bash until a tool set has been measured. Set, it is one number for every agent. Each `agent_call` event records the value used and where it came from (`est.overhead`, `est.overhead_source`) |
 | `ISSUE2PR_ROLE_BUDGET` | 150 | Maximum tokens for a job role |
 | `ISSUE2PR_JOB_BUDGET` | 20000 | Maximum tokens for role plus skills |
 | `ISSUE2PR_COMPACT_TRIES` | 2 | Compaction attempts before feedback |
