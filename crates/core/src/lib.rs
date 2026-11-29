@@ -2,6 +2,7 @@
 //! No UI code lives here: the CLI and the HTTP server both build on this crate.
 
 pub mod chart;
+pub mod claude_files;
 pub mod factory;
 pub mod function;
 pub mod model;

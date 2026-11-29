@@ -143,6 +143,10 @@ fn agent(
     let (overhead, overhead_source) = cfg.overhead.for_tools(tools);
     let estimate = overhead + est_tokens(&system_text) + est_tokens(prompt) + est_tokens(input);
     let mut cmd = Command::new("claude");
+    // Claude Code's scratch files (under $TMPDIR/claude-<uid>/) stay in the run folder.
+    let tmp = cfg.root.join("tmp");
+    fs::create_dir_all(&tmp).ok();
+    cmd.env("TMPDIR", &tmp);
     cmd.current_dir(&cfg.repo).args([
         "-p",
         prompt,

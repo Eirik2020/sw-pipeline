@@ -211,7 +211,12 @@ sw-factory/
   pipelines/      pipeline files; pipelines/issue2pr.toml is the default pipeline
   library/        saved blocks
   runs/           one folder per run, and runs.jsonl
+  cache/          compiled function blocks
+  editor/         the desktop editor's web view data
+  repos/          a good place for clones of target repositories
 ```
+
+Everything a run leaves goes in its run folder: the git worktree, the agents' scratch files (`tmp/`, as each agent gets `TMPDIR` there), and, moved there when the run ends, Claude Code's own transcript, file-history and session-env files for the run's sessions (`claude/`). `issue2pr tidy` does the same for runs made before this. Claude Code's login and settings stay in `~/.claude`.
 
 The factory is `SW_FACTORY`, or else a folder named `sw-factory` next to this checkout. Without one, the tool uses its own `pipelines/` and `library/` and `~/.issue2pr`. In `settings.toml`, each line is a variable, like `ISSUE2PR_MODEL = "sonnet"`; a variable set in the environment wins over the file.
 

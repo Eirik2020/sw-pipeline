@@ -1,5 +1,6 @@
 mod report;
 
+use pipeline::claude_files;
 use pipeline::factory::Factory;
 use pipeline::overhead::Overhead;
 use pipeline::run::{run, Cfg};
@@ -17,6 +18,7 @@ const USAGE: &str = "usage:
   issue2pr run [VALUE...] [--INPUT VALUE...]   run the pipeline (headless) with its inputs
   issue2pr signature                           print the pipeline's inputs and outputs
   issue2pr graph                               print the pipeline as a Mermaid flowchart
+  issue2pr tidy                                move Claude Code's files of earlier runs into their run folders
   issue2pr validate                            check the pipeline file
   issue2pr report [--last N] [--json]          table of recorded runs (default: last 20)
   issue2pr harvest [--all]                     fetch the state of each run's PR with gh
@@ -44,6 +46,16 @@ fn out_root() -> PathBuf {
         return f.runs();
     }
     Path::new(&env::var("HOME").unwrap_or_else(|_| ".".into())).join(".issue2pr")
+}
+
+/// Moves Claude Code's files for a run's sessions into the run folder (see `claude_files`).
+fn tidy(run: &Path) {
+    let Some(config) = claude_files::config_dir() else { return };
+    match claude_files::collect(run, &config) {
+        Ok(moved) if !moved.is_empty() => telemetry::log(&format!("moved {} Claude Code file(s) into {}", moved.len(), run.join("claude").display())),
+        Ok(_) => {}
+        Err(e) => telemetry::log(&format!("could not move Claude Code's files into the run folder: {e}")),
+    }
 }
 
 /// The default pipeline: the factory's `pipelines/issue2pr.toml` when there is one, else the
@@ -270,6 +282,7 @@ fn main() {
             ));
             let result = run(&cfg, &p);
             let rec = Record { cfg: &cfg, pipeline: &pipeline_path, origin: &origin_repo, ws: &ws, base: base_commit, started };
+            tidy(&cfg.root);
             match result {
                 Ok(outputs) => {
                     rec.write(Ok(&outputs));
@@ -285,6 +298,14 @@ fn main() {
                         telemetry::log(&format!("the worktree is kept for a look at {}", path.display()));
                     }
                     die(&format!("FAIL at {msg}"))
+                }
+            }
+        }
+        Some("tidy") => {
+            // For runs made before runs collected Claude Code's files themselves.
+            for entry in fs::read_dir(out_root()).into_iter().flatten().flatten() {
+                if entry.path().join("events.jsonl").is_file() {
+                    tidy(&entry.path());
                 }
             }
         }
