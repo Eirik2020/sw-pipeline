@@ -6,7 +6,10 @@
 //!   settings.toml   default values for the ISSUE2PR_* and SW_PIPELINE_* variables
 //!   pipelines/      pipeline files; pipelines/issue2pr.toml is the default pipeline
 //!   library/        saved blocks
-//!   runs/           one folder per run, and runs.jsonl
+//!   runs/           one folder per run (with the run's git worktree), and runs.jsonl
+//!   cache/          compiled function blocks
+//!   editor/         the desktop editor's web view data
+//!   repos/          suggested place for clones of target repositories
 //! ```
 //!
 //! It is `SW_FACTORY`, or else a folder named `sw-factory` next to the sw-pipeline checkout.

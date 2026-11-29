@@ -119,7 +119,8 @@ fn cfg(inputs: HashMap<String, String>, repo: &str, pipeline: &Path) -> Cfg {
             Err(e) => die(&format!("out dir {}: {e}", dir.display())),
         })
         .expect("an unused folder name");
-    let cache = out.join("../functions");
+    // Compiled function blocks, kept between runs.
+    let cache = Factory::locate(&repo_root()).map_or_else(|| out.join("../functions"), |f| f.root.join("cache/functions"));
     Cfg {
         model: env_or("ISSUE2PR_MODEL", "sonnet".to_string()),
         window,
