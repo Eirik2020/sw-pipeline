@@ -1,0 +1,15 @@
+[package]
+name = "sw-desktop"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "sw-pipeline"
+path = "src/main.rs"
+
+[dependencies]
+sw-server = { path = "../server" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+wry = "0.58"
+tao = "0.38"
+rfd = "0.18"

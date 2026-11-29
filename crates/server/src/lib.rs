@@ -1,0 +1,426 @@
+//! Headless HTTP backend for the pipeline editor. It knows nothing about any particular frontend:
+//! the contract is the JSON API below plus the pipeline file format.
+//!
+//!   GET  /api/fs?dir=PATH         folders and pipeline files in a folder, plus the startup file
+//!   GET  /api/pipeline?file=PATH  a pipeline file as JSON, plus validation errors
+//!   PUT  /api/pipeline?file=PATH  save, creating the file if needed (always written, errors returned)
+//!   GET  /api/info                the startup file, and whether system file dialogs are available
+//!   POST /api/dialog              show a system Open or Save dialog: {"mode": "open"|"save", "dir", "name"}
+//!   POST /api/validate            validate a pipeline without saving
+//!   GET  /api/chart?file=PATH     Mermaid flowchart of a saved pipeline
+//!   GET  /api/skills              skill names available to agent blocks
+//!   POST /api/runs                start a run: {"issue": 7, "repo": "/path", "file": "PATH"}
+//!
+//! PATH is a `.toml` file anywhere on this machine: absolute, or relative to the folder of the
+//! startup file. Without it, the startup file is used. The server only answers requests addressed
+//! to localhost and sends no CORS headers, so other web pages cannot use it.
+
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::extract::Request;
+use axum::http::header::HOST;
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::response::sse::{Event, Sse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures::stream::{self, Stream};
+use pipeline::{chart, validate, Pipeline};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::task::JoinHandle;
+use tower_http::services::ServeDir;
+
+struct Run {
+    lines: Mutex<Vec<String>>,
+    exit: Mutex<Option<i32>>,
+}
+
+/// What a system file dialog is asked for.
+pub enum Pick {
+    Open { dir: Option<PathBuf> },
+    Save { dir: Option<PathBuf>, name: Option<String> },
+}
+
+/// Shows a system file dialog and resolves to the chosen path, or `None` if it was cancelled.
+/// A desktop shell supplies this. The headless server has none, and frontends then draw their own.
+pub type Picker = Arc<dyn Fn(Pick) -> Pin<Box<dyn Future<Output = Option<PathBuf>> + Send>> + Send + Sync>;
+
+/// How to start the backend.
+pub struct Options {
+    /// The pipeline file opened at startup.
+    pub pipeline: PathBuf,
+    /// Folder of skills that agent blocks can load.
+    pub skills: PathBuf,
+    /// Folder of a built frontend to serve next to the API, if any.
+    pub web: Option<PathBuf>,
+    /// Port on 127.0.0.1. Zero picks a free one.
+    pub port: u16,
+    pub picker: Option<Picker>,
+}
+
+impl Options {
+    /// The repository's own pipeline, skills and built frontend (if it has been built).
+    pub fn defaults() -> Options {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let built = root.join("web/dist");
+        Options {
+            pipeline: root.join("pipelines/issue2pr.toml"),
+            skills: root.join("skills"),
+            web: built.join("index.html").is_file().then_some(built),
+            port: 8787,
+            picker: None,
+        }
+    }
+}
+
+struct App {
+    pipeline: PathBuf,
+    skills: PathBuf,
+    picker: Option<Picker>,
+    runs: Mutex<HashMap<u64, Arc<Run>>>,
+    next: Mutex<u64>,
+}
+
+type Shared = Arc<App>;
+type ApiError = (StatusCode, String);
+
+#[derive(Serialize)]
+struct Loaded {
+    pipeline: Pipeline,
+    errors: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Checked {
+    errors: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RunRequest {
+    issue: u64,
+    repo: String,
+    file: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    file: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Listing {
+    dir: String,
+    parent: Option<String>,
+    dirs: Vec<String>,
+    files: Vec<String>,
+    startup: String,
+}
+
+#[derive(Serialize)]
+struct Info {
+    startup: String,
+    native_dialogs: bool,
+}
+
+#[derive(Deserialize)]
+struct DialogRequest {
+    mode: String,
+    dir: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Picked {
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DirQuery {
+    dir: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Started {
+    id: u64,
+}
+
+fn bad(e: impl ToString) -> ApiError {
+    (StatusCode::BAD_REQUEST, e.to_string())
+}
+
+fn folder(app: &App) -> PathBuf {
+    match app.pipeline.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// Resolves the file of a request: an absolute path, or one relative to the startup file's folder.
+/// Only `.toml` files are accepted, so the API cannot be used to overwrite other kinds of file.
+fn resolve(app: &App, file: &Option<String>) -> Result<PathBuf, ApiError> {
+    let Some(name) = file else {
+        return Ok(app.pipeline.clone());
+    };
+    let path = Path::new(name);
+    let is_toml = path.extension().is_some_and(|e| e == "toml") && path.file_stem().is_some();
+    if !is_toml {
+        return Err(bad(format!("\"{name}\" is not a pipeline file: the name must end in .toml")));
+    }
+    Ok(if path.is_absolute() { path.to_path_buf() } else { folder(app).join(path) })
+}
+
+fn load(path: &Path) -> Result<Pipeline, ApiError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("cannot read {}: {e}", path.display())))?;
+    Pipeline::from_toml(&text).map_err(bad)
+}
+
+async fn list_dir(
+    State(app): State<Shared>,
+    Query(q): Query<DirQuery>,
+) -> Result<Json<Listing>, ApiError> {
+    let dir = q.dir.map(PathBuf::from).unwrap_or_else(|| folder(&app));
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("cannot open {}: {e}", dir.display())))?;
+    let entries = std::fs::read_dir(&dir)
+        .map_err(|e| (StatusCode::NOT_FOUND, format!("cannot open {}: {e}", dir.display())))?;
+    let (mut dirs, mut files) = (Vec::new(), Vec::new());
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            dirs.push(name);
+        } else if path.is_file() && name.ends_with(".toml") {
+            files.push(name);
+        }
+    }
+    dirs.sort();
+    files.sort();
+    Ok(Json(Listing {
+        parent: dir.parent().map(|p| p.display().to_string()),
+        dir: dir.display().to_string(),
+        dirs,
+        files,
+        startup: app.pipeline.display().to_string(),
+    }))
+}
+
+async fn get_info(State(app): State<Shared>) -> Json<Info> {
+    Json(Info {
+        startup: app.pipeline.display().to_string(),
+        native_dialogs: app.picker.is_some(),
+    })
+}
+
+async fn post_dialog(
+    State(app): State<Shared>,
+    Json(req): Json<DialogRequest>,
+) -> Result<Json<Picked>, ApiError> {
+    let picker = app
+        .picker
+        .as_ref()
+        .ok_or((StatusCode::NOT_FOUND, "this backend has no system file dialogs".to_string()))?;
+    let dir = req.dir.map(PathBuf::from);
+    let pick = match req.mode.as_str() {
+        "open" => Pick::Open { dir },
+        "save" => Pick::Save { dir, name: req.name },
+        other => return Err(bad(format!("unknown dialog mode \"{other}\""))),
+    };
+    let path = picker(pick).await.map(|p| {
+        // A save dialog lets the user type any name. Pipelines are always .toml files.
+        if p.extension().is_some_and(|e| e == "toml") { p } else { p.with_extension("toml") }
+    });
+    Ok(Json(Picked { path: path.map(|p| p.display().to_string()) }))
+}
+
+/// Refuses requests that were not addressed to this machine by a local name, which stops another
+/// site from reaching the API through a DNS name that points at 127.0.0.1.
+async fn local_only(req: Request, next: Next) -> Result<Response, ApiError> {
+    let host = req.headers().get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+    let name = host.rsplit_once(':').map_or(host, |(name, port)| {
+        if port.chars().all(|c| c.is_ascii_digit()) { name } else { host }
+    });
+    if matches!(name, "127.0.0.1" | "localhost" | "[::1]") {
+        Ok(next.run(req).await)
+    } else {
+        Err((StatusCode::FORBIDDEN, format!("host \"{host}\" is not local")))
+    }
+}
+
+async fn get_pipeline(
+    State(app): State<Shared>,
+    Query(q): Query<FileQuery>,
+) -> Result<Json<Loaded>, ApiError> {
+    let pipeline = load(&resolve(&app, &q.file)?)?;
+    let errors = validate(&pipeline);
+    Ok(Json(Loaded { pipeline, errors }))
+}
+
+async fn put_pipeline(
+    State(app): State<Shared>,
+    Query(q): Query<FileQuery>,
+    Json(p): Json<Pipeline>,
+) -> Result<Json<Checked>, ApiError> {
+    std::fs::write(resolve(&app, &q.file)?, p.to_toml()).map_err(bad)?;
+    Ok(Json(Checked { errors: validate(&p) }))
+}
+
+async fn post_validate(Json(p): Json<Pipeline>) -> Json<Checked> {
+    Json(Checked { errors: validate(&p) })
+}
+
+async fn get_chart(
+    State(app): State<Shared>,
+    Query(q): Query<FileQuery>,
+) -> Result<String, ApiError> {
+    Ok(chart::mermaid(&load(&resolve(&app, &q.file)?)?))
+}
+
+async fn get_skills(State(app): State<Shared>) -> Json<Vec<String>> {
+    let mut names: Vec<String> = std::fs::read_dir(&app.skills)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("SKILL.md").is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    Json(names)
+}
+
+fn cli_binary() -> PathBuf {
+    let exe = std::env::current_exe().expect("own path");
+    exe.with_file_name(format!("issue2pr{}", std::env::consts::EXE_SUFFIX))
+}
+
+async fn start_run(
+    State(app): State<Shared>,
+    Json(req): Json<RunRequest>,
+) -> Result<Json<Started>, ApiError> {
+    let file = resolve(&app, &req.file)?;
+    let errors = validate(&load(&file)?);
+    if !errors.is_empty() {
+        return Err(bad(format!("pipeline is not valid: {}", errors.join("; "))));
+    }
+    let mut child = Command::new(cli_binary())
+        .arg("--pipeline")
+        .arg(&file)
+        .args(["run", &req.issue.to_string(), &req.repo])
+        .env("ISSUE2PR_SKILLS", &app.skills)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| bad(format!("cannot start issue2pr: {e}")))?;
+
+    let run = Arc::new(Run {
+        lines: Mutex::new(Vec::new()),
+        exit: Mutex::new(None),
+    });
+    let id = {
+        let mut next = app.next.lock().unwrap();
+        *next += 1;
+        *next
+    };
+    app.runs.lock().unwrap().insert(id, run.clone());
+
+    let pipe = |reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>, run: Arc<Run>| {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                run.lines.lock().unwrap().push(line);
+            }
+        })
+    };
+    let out = pipe(Box::new(child.stdout.take().unwrap()), run.clone());
+    let err = pipe(Box::new(child.stderr.take().unwrap()), run.clone());
+    tokio::spawn(async move {
+        let status = child.wait().await;
+        let _ = (out.await, err.await);
+        let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+        *run.exit.lock().unwrap() = Some(code);
+    });
+    Ok(Json(Started { id }))
+}
+
+async fn run_events(
+    State(app): State<Shared>,
+    UrlPath(id): UrlPath<u64>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let run = app
+        .runs
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .ok_or((StatusCode::NOT_FOUND, format!("no run {id}")))?;
+    let events = stream::unfold((run, 0usize, false), |(run, idx, ended)| async move {
+        if ended {
+            return None;
+        }
+        loop {
+            let line = run.lines.lock().unwrap().get(idx).cloned();
+            if let Some(line) = line {
+                return Some((Ok(Event::default().event("log").data(line)), (run, idx + 1, false)));
+            }
+            let exit = *run.exit.lock().unwrap();
+            if let Some(code) = exit {
+                let all = run.lines.lock().unwrap().len();
+                if idx >= all {
+                    let ev = Event::default().event("exit").data(code.to_string());
+                    return Some((Ok(ev), (run, idx, true)));
+                }
+                continue;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    });
+    Ok(Sse::new(events))
+}
+
+/// Starts the backend and returns its address plus the task that serves it.
+pub async fn start(opts: Options) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
+    let pipeline = opts.pipeline.canonicalize()?;
+    let app = Arc::new(App {
+        pipeline,
+        skills: opts.skills,
+        picker: opts.picker,
+        runs: Mutex::new(HashMap::new()),
+        next: Mutex::new(0),
+    });
+    let mut router = Router::new()
+        .route("/api/info", get(get_info))
+        .route("/api/dialog", post(post_dialog))
+        .route("/api/fs", get(list_dir))
+        .route("/api/pipeline", get(get_pipeline).put(put_pipeline))
+        .route("/api/validate", post(post_validate))
+        .route("/api/chart", get(get_chart))
+        .route("/api/skills", get(get_skills))
+        .route("/api/runs", post(start_run))
+        .route("/api/runs/:id/events", get(run_events))
+        .layer(middleware::from_fn(local_only))
+        .with_state(app);
+    if let Some(web) = &opts.web {
+        router = router.fallback_service(ServeDir::new(web));
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", opts.port)).await?;
+    let addr = listener.local_addr()?;
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("server runs");
+    });
+    Ok((addr, task))
+}

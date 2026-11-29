@@ -1,5 +1,6 @@
 // Browser smoke test of the editor against a running sw-server.
-// Start sw-server on a folder that holds only issue2pr.toml: the test writes copy.toml next to it.
+// Start sw-server on a scratch folder that holds issue2pr.toml and an empty folder sub/, and pass that
+// folder as SMOKE_DIR. The test writes sub/copy.toml.
 // Usage: SMOKE_URL=http://127.0.0.1:8787 SMOKE_SHOT=editor.png node smoke.cjs
 const { chromium } = require("playwright");
 
@@ -61,18 +62,25 @@ function check(ok, what) {
   check((await nodes()) === 10, "the Delete button removes the selected block");
 
   await page.click("#file-save-as");
+  await page.waitForSelector(".files .file");
+  await page.click(".files .dir:has-text('sub/')");
+  await page.waitForSelector(".files .empty");
   await page.fill("#save-name", "copy");
   await page.click("#save-confirm");
   await page.waitForSelector("text=copy.toml: Saved copy.toml");
-  check(true, "Save as writes a copy under a new name");
+  check(true, "Save as writes a copy into another folder");
+
+  await page.reload();
+  await page.waitForSelector("text=copy.toml: Opened copy.toml");
+  check((await nodes()) === 10, "a reload returns to the file that was open");
 
   await page.click("#file-open");
-  await page.waitForSelector(".files");
-  check((await page.locator(".files button").count()) === 2, "Open lists both pipeline files");
-  await page.click(".files button:has-text('issue2pr.toml')");
+  await page.waitForSelector(".files .file:has-text('copy.toml')");
+  await page.click("#fs-up");
+  await page.click(".files .file:has-text('issue2pr.toml')");
   await page.waitForSelector("text=issue2pr.toml: Opened issue2pr.toml");
   await settle();
-  check((await nodes()) === 11 && (await edges()) === 17, "Open loads the original, untouched by the copy");
+  check((await nodes()) === 11 && (await edges()) === 17, "Open browses up a folder and loads the untouched original");
 
   await page.click("text=+ agent");
   await page.click("#file-new");
@@ -84,12 +92,14 @@ function check(ok, what) {
   check(await page.locator("#run-button").isDisabled(), "an unsaved pipeline cannot be run");
 
   await page.click("#file-open");
-  await page.click(".files button:has-text('issue2pr.toml')");
+  await page.fill("#fs-path", process.env.SMOKE_DIR || ".");
+  await page.press("#fs-path", "Enter");
+  await page.click(".files .file:has-text('issue2pr.toml')");
   await page.waitForSelector("text=issue2pr.toml: Opened issue2pr.toml");
   await page.waitForSelector("text=Pipeline is valid");
 
-  const outside = await page.request.get(`${url}/api/pipeline?file=../secret.toml`);
-  check(outside.status() === 400, "the server refuses file names outside the pipeline folder");
+  const other = await page.request.get(`${url}/api/pipeline?file=/etc/hostname`);
+  check(other.status() === 400, "the server only reads and writes .toml files");
 
   await page.click(".react-flow__pane", { position: { x: 30, y: 30 } });
   await page.fill("#run-issue", "7");
