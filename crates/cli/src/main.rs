@@ -460,6 +460,12 @@ fn adr_cmd(args: &[String]) {
             if folder.is_none() {
                 eprintln!("The wiki is off (ISSUE2PR_WIKI is off or empty, or unset with no factory). Set ISSUE2PR_WIKI to the wiki folder before approving.");
             }
+            if let Some(dir) = run_dir.as_deref() {
+                let block = env::var("ISSUE2PR_BLOCK").unwrap_or_default();
+                if let Err(e) = adr::record_stop(dir, &block, drafts.len()) {
+                    telemetry::log(&format!("WARNING: adr: the stop is not recorded, so the run counts as failed: {e}"));
+                }
+            }
             die(&format!("adr: {} draft(s) wait for approval, so the run stops here", drafts.len()));
         }
         ["approve", ..] => {
@@ -727,6 +733,16 @@ impl Record<'_> {
             telemetry::log(&format!("WARNING: adr: {e}"));
             None
         })));
+        // A stop at the ADR gate waits for the owner; it is not a broken run.
+        let stop = result.is_err().then(|| adr::gate_stop(&cfg.root, &events)).flatten();
+        if let Some(stop) = &stop {
+            // Without a store (wiki off, or its summary failed) only the drafts are known.
+            if !summary["adr"].is_object() {
+                summary["adr"] = json!({});
+            }
+            summary["adr"]["drafts"] = stop["drafts"].clone();
+            summary["adr"]["drafts_dir"] = stop["drafts_dir"].clone();
+        }
         let ended = now_ms();
         let outputs: serde_json::Map<String, serde_json::Value> = match result {
             Ok(o) => o.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect(),
@@ -752,7 +768,11 @@ impl Record<'_> {
             "started": self.started,
             "ended": ended,
             "duration_ms": ended - self.started,
-            "result": if result.is_ok() { "pass" } else { "fail" },
+            "result": match (&result, &stop) {
+                (Ok(_), _) => "pass",
+                (Err(_), Some(_)) => "waiting_for_approval",
+                (Err(_), None) => "fail",
+            },
             "error": result.err(),
             "repo": repo_name,
             "pipeline": self.pipeline.file_stem().map(|s| s.to_string_lossy().into_owned()),

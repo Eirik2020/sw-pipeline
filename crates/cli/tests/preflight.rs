@@ -203,6 +203,74 @@ fn a_run_records_its_use_of_the_adrs() {
     assert_eq!(run["summary"]["adr"], serde_json::json!({"queries": 0, "ids": [], "misses": []}), "{run}");
 }
 
+const DRAFT: &str = "# ADR-draft-1: One owner (2026-11-29)\n\nStatus: proposed\nTags: uart\nPaths: src/uart/\n\n\
+    ## Context\nc\n## Decision\nd\n## Rejected\nr\n## Consequences\nq\n";
+
+fn two_drafts() -> String {
+    format!("ADRs: 2\n\n## Draft ADRs\n\n{DRAFT}\n{}", DRAFT.replace("One owner", "Two owners"))
+}
+
+/// Runs a step that pipes `report` through the ADR gate.
+fn run_gate(name: &str, report: &str, env: &[(&str, &str)]) -> (PathBuf, i32, String) {
+    let dir = setup(name, "issue2pr adr gate < $REPORT");
+    let file = dir.join("report.md");
+    std::fs::write(&file, report).unwrap();
+    let mut env = env.to_vec();
+    env.push(("REPORT", file.to_str().unwrap()));
+    let (code, _, err) = cli(&dir, &dir.join("mine"), &env);
+    (dir, code, err)
+}
+
+#[test]
+fn a_stop_at_the_adr_gate_is_recorded_as_waiting_for_approval() {
+    let (dir, code, err) = run_gate("gate-stop", &two_drafts(), &[("ISSUE2PR_WIKI", "off")]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("FAIL at work -> fail"), "{err}");
+    let run = only_run(&dir);
+    assert_eq!(run["result"], "waiting_for_approval", "{run}\n{err}");
+    assert!(run["error"].is_string(), "{run}");
+    let folder = Path::new(run["dir"].as_str().unwrap());
+    let adr = serde_json::json!({"drafts": 2, "drafts_dir": folder.join("adr")});
+    assert_eq!(run["summary"]["adr"], adr, "{run}");
+    let full: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join("run.json")).unwrap()).unwrap();
+    assert_eq!(full["result"], "waiting_for_approval", "{full}");
+    assert_eq!(full["summary"]["adr"], adr, "{full}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_issue2pr"))
+        .arg("report")
+        .env("ISSUE2PR_OUT", dir.join("out"))
+        .env("SW_FACTORY", dir.join("no-factory"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(out.contains("waiting_for_approval (2)"), "{out}");
+    assert!(out.contains("1 runs, 0 passed, 1 waiting for approval (2 drafts)"), "{out}");
+}
+
+#[test]
+fn a_gate_stop_with_a_wiki_keeps_the_adr_use() {
+    let wiki = std::env::temp_dir().join(format!("issue2pr-pre-gate-wiki-store-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&wiki);
+    std::fs::create_dir_all(&wiki).unwrap();
+    let (dir, code, err) = run_gate("gate-wiki", &two_drafts(), &[("ISSUE2PR_WIKI", wiki.to_str().unwrap())]);
+    assert_eq!(code, 1, "{err}");
+    let run = only_run(&dir);
+    assert_eq!(run["result"], "waiting_for_approval", "{run}\n{err}");
+    let drafts_dir = Path::new(run["dir"].as_str().unwrap()).join("adr");
+    let adr = serde_json::json!({"queries": 0, "ids": [], "misses": [], "drafts": 2, "drafts_dir": drafts_dir});
+    assert_eq!(run["summary"]["adr"], adr, "{run}");
+}
+
+#[test]
+fn a_gate_error_is_a_failure() {
+    let (dir, code, err) = run_gate("gate-error", "ADRs: 2\n", &[("ISSUE2PR_WIKI", "off")]);
+    assert_eq!(code, 1, "{err}");
+    let run = only_run(&dir);
+    assert_eq!(run["result"], "fail", "{run}\n{err}");
+    assert!(run["summary"]["adr"].is_null(), "{run}");
+    assert!(!Path::new(run["dir"].as_str().unwrap()).join("gate-stop.json").exists());
+}
+
 #[test]
 fn every_run_gets_its_own_artifact_folder() {
     let dir = setup("folders", "true");
