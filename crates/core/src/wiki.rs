@@ -3,7 +3,9 @@
 //! A report cites a fact as a bullet, `` - `path:line`: claim ``, followed by indented lines
 //! whose backticked pieces are the code the claim rests on. The facts are kept in
 //! `entries.tsv` in the wiki folder. A fact stays valid while all of its pieces are still in
-//! the cited file, wherever they moved to and however the whitespace changed.
+//! the cited file, wherever they moved to and however the whitespace changed. A match proves
+//! the code is there, not that the claim is true: `wiki check` (see `claims`) asks a small model
+//! whether the snippet supports the claim, and keeps its verdict on the entry.
 
 use crate::{process, telemetry};
 use serde_json::json;
@@ -16,8 +18,10 @@ use std::time::Duration;
 
 const FILE: &str = "entries.tsv";
 const QUERIES: &str = "queries.jsonl";
-const HEADER: &str = "path\tline\tlines\tsnippet\tclaim\tcommit\tblock\trun\tadded";
-/// The header of a file without the `lines` column, which is still read.
+const HEADER: &str = "path\tline\tlines\tsnippet\tclaim\tcommit\tblock\trun\tadded\tverdict";
+/// The header of a file without the `verdict` column, which is still read.
+const UNCHECKED_HEADER: &str = "path\tline\tlines\tsnippet\tclaim\tcommit\tblock\trun\tadded";
+/// The header of a file without the `lines` and `verdict` columns, which is still read.
 const OLD_HEADER: &str = "path\tline\tsnippet\tclaim\tcommit\tblock\trun\tadded";
 const GIT_LIMIT: Duration = Duration::from_secs(120);
 
@@ -57,7 +61,15 @@ pub struct Entry {
     pub run: String,
     /// When it was added, in milliseconds since the Unix epoch.
     pub added: u64,
+    /// What the claim check said: `supported`, `unsupported`, or empty when not checked yet.
+    /// It is cleared when the claim or the snippet changes.
+    pub verdict: String,
 }
+
+/// The verdict of a claim whose snippet supports it.
+pub const SUPPORTED: &str = "supported";
+/// The verdict of a claim whose snippet does not support it. A query hides such an entry.
+pub const UNSUPPORTED: &str = "unsupported";
 
 /// Whether an entry still matches the code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,14 +126,15 @@ pub fn read(wiki: &Path) -> Result<Vec<Entry>, String> {
         return Ok(vec![]);
     }
     let mut lines = text.strip_suffix('\n').unwrap_or(&text).split('\n');
-    let old = match lines.next() {
-        Some(HEADER) => false,
-        Some(OLD_HEADER) => true,
+    let layout = match lines.next() {
+        Some(HEADER) => Layout::Current,
+        Some(UNCHECKED_HEADER) => Layout::Unchecked,
+        Some(OLD_HEADER) => Layout::Old,
         _ => return Err(format!("{}:1: the header is not `{}`", file.display(), HEADER.replace('\t', " "))),
     };
     lines
         .enumerate()
-        .map(|(i, line)| parse_row(line, old).map_err(|e| format!("{}:{}: {e}", file.display(), i + 2)))
+        .map(|(i, line)| parse_row(line, layout).map_err(|e| format!("{}:{}: {e}", file.display(), i + 2)))
         .collect()
 }
 
@@ -164,19 +177,36 @@ pub fn summary(wiki: &Path, run: &str, entries_at_start: Option<usize>, pruned: 
     })
 }
 
-/// One line of `entries.tsv` after the header. An `old` row has no `lines` field.
-fn parse_row(line: &str, old: bool) -> Result<Entry, String> {
+/// The columns of a file, by its header.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Current,
+    /// No `verdict`.
+    Unchecked,
+    /// No `lines` and no `verdict`.
+    Old,
+}
+
+/// One line of `entries.tsv` after the header.
+fn parse_row(line: &str, layout: Layout) -> Result<Entry, String> {
     let mut fields: Vec<&str> = line.split('\t').collect();
-    let expected = if old { 8 } else { 9 };
+    let expected = match layout {
+        Layout::Current => 10,
+        Layout::Unchecked => 9,
+        Layout::Old => 8,
+    };
     let found = fields.len();
     let wrong = || format!("expected {expected} fields, found {found}");
     if found != expected {
         return Err(wrong());
     }
-    if old {
+    if layout == Layout::Old {
         fields.insert(2, "1");
     }
-    let [path, number, length, snippet, claim, commit, block, run, added] = fields[..] else {
+    if layout != Layout::Current {
+        fields.push("");
+    }
+    let [path, number, length, snippet, claim, commit, block, run, added, verdict] = fields[..] else {
         return Err(wrong());
     };
     Ok(Entry {
@@ -193,11 +223,12 @@ fn parse_row(line: &str, old: bool) -> Result<Entry, String> {
         block: unescape(block)?,
         run: unescape(run)?,
         added: added.parse().map_err(|_| format!("added `{added}` is not a number"))?,
+        verdict: unescape(verdict)?,
     })
 }
 
 /// Replaces `entries.tsv` as a whole, so a reader never sees half of it.
-fn write(wiki: &Path, entries: &[Entry]) -> Result<(), String> {
+pub(crate) fn write(wiki: &Path, entries: &[Entry]) -> Result<(), String> {
     let mut text = format!("{HEADER}\n");
     for e in entries {
         let fields = [
@@ -210,6 +241,7 @@ fn write(wiki: &Path, entries: &[Entry]) -> Result<(), String> {
             escape(&e.block),
             escape(&e.run),
             e.added.to_string(),
+            escape(&e.verdict),
         ];
         text.push_str(&fields.join("\t"));
         text.push('\n');
@@ -525,6 +557,7 @@ pub fn add(wiki: &Path, repo: &Path, report: &str, block: &str, run: &str) -> Re
             block: block.into(),
             run: run.into(),
             added: telemetry::now_ms(),
+            verdict: String::new(),
         };
         let Status::Valid { line } = check(&root, &entry) else {
             done.rejected += 1;
@@ -538,13 +571,16 @@ pub fn add(wiki: &Path, repo: &Path, report: &str, block: &str, run: &str) -> Re
     valid.reverse();
     valid.retain(|e| taken.take(e, Some(e.line)));
     valid.reverse();
-    for entry in valid {
+    for mut entry in valid {
         // An older file may hold the location more than once: all of those go.
         let same = |e: &Entry| {
             e.path == entry.path
                 && (e.snippet == entry.snippet || check(&root, e) == Status::Valid { line: entry.line })
         };
         let at = entries.iter().position(same);
+        // The same claim on the same code keeps its verdict.
+        let verdict = entries.iter().find(|e| same(e) && e.claim == entry.claim && e.snippet == entry.snippet && !e.verdict.is_empty());
+        entry.verdict = verdict.map(|e| e.verdict.clone()).unwrap_or_default();
         entries.retain(|e| !same(e));
         match at {
             Some(at) => {
@@ -577,13 +613,12 @@ pub fn prune(wiki: &Path, repo: &Path) -> Result<PruneReport, String> {
         let mut fragments: Vec<&str> = entry.snippet.split('\n').collect();
         drop_weak(&mut fragments);
         let snippet = fragments.join("\n");
-        if snippet != entry.snippet {
+        let claim = strip_code(&entry.claim, &snippet);
+        if snippet != entry.snippet || claim != entry.claim {
+            // The verdict was on the old text.
             entry.snippet = snippet;
-            rewritten = true;
-        }
-        let claim = strip_code(&entry.claim, &entry.snippet);
-        if claim != entry.claim {
             entry.claim = claim;
+            entry.verdict.clear();
             rewritten = true;
         }
     }
@@ -647,7 +682,7 @@ pub struct QueryReport {
 /// to `queries.jsonl` in the wiki folder, when that folder exists.
 pub fn query(wiki: &Path, repo: &Path, q: &Query, run: Option<&str>, block: Option<&str>) -> Result<QueryReport, String> {
     let entries = read(wiki)?;
-    let (mut matched, mut shown, mut stale) = (0, 0, 0);
+    let (mut matched, mut shown, mut stale, mut unsupported) = (0, 0, 0, 0);
     let mut lines = Vec::new();
     if entries.is_empty() {
         lines.push("The wiki is empty.".to_string());
@@ -661,6 +696,9 @@ pub fn query(wiki: &Path, repo: &Path, q: &Query, run: Option<&str>, block: Opti
             })
             .collect();
         stale = entries.len() - valid.len();
+        let before = valid.len();
+        valid.retain(|(_, e)| e.verdict != UNSUPPORTED);
+        unsupported = before - valid.len();
         if q.terms.is_empty() && q.paths.is_empty() {
             let mut files = BTreeMap::new();
             for (_, e) in &valid {
@@ -705,11 +743,16 @@ pub fn query(wiki: &Path, repo: &Path, q: &Query, run: Option<&str>, block: Opti
             1 => lines.push("1 stale entry hidden.".to_string()),
             n => lines.push(format!("{n} stale entries hidden.")),
         }
+        match unsupported {
+            0 => {}
+            1 => lines.push("1 entry hidden whose code does not support its claim.".to_string()),
+            n => lines.push(format!("{n} entries hidden whose code does not support their claims.")),
+        }
     }
     // A query by hand must not create the folder.
     let warning = if wiki.is_dir() {
         let record = json!({"time": telemetry::now_ms(), "run": run, "block": block,
-            "terms": q.terms, "paths": q.paths, "matched": matched, "shown": shown, "stale": stale});
+            "terms": q.terms, "paths": q.paths, "matched": matched, "shown": shown, "stale": stale, "unsupported": unsupported});
         telemetry::append_line(&wiki.join(QUERIES), &record).err()
     } else {
         None
@@ -783,6 +826,7 @@ mod tests {
             block: "research".into(),
             run: "run-1".into(),
             added: 5,
+            verdict: String::new(),
         }
     }
 
@@ -859,7 +903,7 @@ mod tests {
     fn a_malformed_file_names_the_line() {
         let wiki = folder("malformed");
         assert!(read(&wiki).unwrap().is_empty());
-        let text = format!("{HEADER}\na\t1\t1\tx\tc\th\tb\tr\t2\na\t1\t1\tx\tc\th\tb\tr\n");
+        let text = format!("{HEADER}\na\t1\t1\tx\tc\th\tb\tr\t2\t\na\t1\t1\tx\tc\th\tb\tr\t2\n");
         fs::write(wiki.join(FILE), &text).unwrap();
         let error = read(&wiki).unwrap_err();
         assert!(error.contains("entries.tsv:3"), "{error}");
@@ -987,7 +1031,7 @@ mod tests {
         add(&wiki, &repo, "- `a.rs:2`: b\n  `fn b()`\n", "research", "run-1").unwrap();
         let text = fs::read_to_string(wiki.join(FILE)).unwrap();
         assert_eq!(text.lines().next(), Some(HEADER));
-        assert!(text.lines().all(|l| l.split('\t').count() == 9), "{text}");
+        assert!(text.lines().all(|l| l.split('\t').count() == 10), "{text}");
         let snippets: Vec<String> = read(&wiki).unwrap().into_iter().map(|e| e.snippet).collect();
         assert_eq!(snippets, ["fn a()", "fn b()"]);
     }
@@ -1064,6 +1108,40 @@ mod tests {
         assert_eq!(status("fn re_prune() {}\n", &cited.snippet), Status::Stale);
         assert_eq!(status("pruned\nprune();\n", &cited.snippet), Status::Valid { line: 2 });
         assert_eq!(status("prune();\nErrors\n", "prune\nErr"), Status::Stale);
+    }
+
+    #[test]
+    fn verdicts_are_kept_until_the_claim_changes() {
+        let (repo, wiki) = (folder("verdict-repo"), folder("verdict-wiki"));
+        run_git(&repo, &["init", "-q"]);
+        commit(&repo, "a.rs", "fn a() {}\nfn b() {}\n");
+        // A file without the verdict column is read as unchecked.
+        fs::write(wiki.join(FILE), format!("{UNCHECKED_HEADER}\na.rs\t1\t1\tfn a()\ta\th\tb\tr\t2\n")).unwrap();
+        assert_eq!(read(&wiki).unwrap()[0].verdict, "");
+        let judged = |claim: &str, snippet: &str| Entry { verdict: SUPPORTED.into(), ..claimed("a.rs", 1, snippet, claim) };
+        write(&wiki, &[judged("a", "fn a()"), judged("b", "fn b()")]).unwrap();
+        // The same claim again keeps its verdict; a new claim on the same code has none.
+        add(&wiki, &repo, "- `a.rs:1`: a\n  `fn a()`\n- `a.rs:2`: b is new\n  `fn b()`\n", "research", "run-2").unwrap();
+        let verdicts = || read(&wiki).unwrap().into_iter().map(|e| (e.claim, e.verdict)).collect::<Vec<_>>();
+        assert_eq!(verdicts(), [("a".into(), SUPPORTED.to_string()), ("b is new".into(), String::new())]);
+        // A claim that prune rewrites loses its verdict.
+        write(&wiki, &[judged("calls `fn a()`", "fn a()"), judged("b", "fn b()")]).unwrap();
+        prune(&wiki, &repo).unwrap();
+        assert_eq!(verdicts(), [("calls".into(), String::new()), ("b".into(), SUPPORTED.to_string())]);
+    }
+
+    #[test]
+    fn a_query_hides_unsupported_claims() {
+        let wrong = Entry { verdict: UNSUPPORTED.into(), ..claimed("a.rs", 2, "two", "wrong") };
+        let right = Entry { verdict: SUPPORTED.into(), ..claimed("a.rs", 1, "one", "right") };
+        let (repo, wiki) = stocked("unsupported", &[("a.rs", "one\ntwo\n")], &[right, wrong]);
+        assert_eq!(
+            ask(&wiki, &repo, &["r"], &[], QUERY_LIMIT),
+            "## a.rs\nL1: right\n  `one`\n1 entry hidden whose code does not support its claim."
+        );
+        assert_eq!(ask(&wiki, &repo, &[], &[], QUERY_LIMIT), "a.rs: 1\nTotal: 1\n1 entry hidden whose code does not support its claim.");
+        let log = fs::read_to_string(wiki.join(QUERIES)).unwrap();
+        assert!(log.lines().all(|l| l.contains(r#""unsupported":1"#)), "{log}");
     }
 
     #[test]
@@ -1247,11 +1325,11 @@ mod tests {
         }
         assert_eq!(
             records[0],
-            json!({"run": "run-7", "block": "plan", "terms": ["Claim"], "paths": ["./a"], "matched": 2, "shown": 1, "stale": 1})
+            json!({"run": "run-7", "block": "plan", "terms": ["Claim"], "paths": ["./a"], "matched": 2, "shown": 1, "stale": 1, "unsupported": 0})
         );
         assert_eq!(
             records[1],
-            json!({"run": null, "block": null, "terms": [], "paths": [], "matched": 2, "shown": 0, "stale": 1})
+            json!({"run": null, "block": null, "terms": [], "paths": [], "matched": 2, "shown": 0, "stale": 1, "unsupported": 0})
         );
     }
 }

@@ -4,6 +4,7 @@
 pub mod adr;
 pub mod analysis;
 pub mod chart;
+pub mod claims;
 pub mod claude_files;
 pub mod factory;
 pub mod function;

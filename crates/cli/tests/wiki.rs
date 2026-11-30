@@ -215,3 +215,54 @@ fn query_refuses_bad_arguments() {
     let out = wiki_command(&dir, &["query", "--", "--all"], None).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// A stand-in for `claude` in `dir` that supports a claim with "exists" in it.
+fn judge_stub(dir: &Path) -> String {
+    let path = dir.join("claude");
+    std::fs::write(
+        &path,
+        "#!/bin/bash\ncase \"$2\" in *exists*) r='SUPPORTED\\nshown' ;; *) r='UNSUPPORTED\\nnot shown' ;; esac\nprintf '{\"type\":\"result\",\"is_error\":false,\"result\":\"%s\"}\\n' \"$r\"\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default())
+}
+
+#[test]
+fn check_keeps_the_verdicts_and_query_hides_the_unsupported() {
+    let (repo, wiki, bin) = (folder("check-repo"), folder("check-store"), folder("check-bin"));
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    git(&repo, &["add", "a.rs"]);
+    git(&repo, &["commit", "-q", "-m", "a"]);
+    let mut child = wiki_command(&repo, &["add"], Some(&wiki)).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"- `a.rs:1`: a exists\n  `fn a()`\n- `a.rs:2`: b returns a number\n  `fn b()`\n").unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    let path = judge_stub(&bin);
+    let mut check = wiki_command(&repo, &["check", "--jobs", "2"], Some(&wiki));
+    check.env("PATH", &path);
+    let out = stdout_of(check);
+    assert!(out.contains("unsupported a.rs:2: b returns a number (not shown)"), "{out}");
+    assert!(out.ends_with("checked 2 claims with haiku: 1 supported, 1 unsupported, 0 failed; 0 unchecked left\n"), "{out}");
+    let tsv = std::fs::read_to_string(wiki.join("entries.tsv")).unwrap();
+    assert!(tsv.lines().next().unwrap().ends_with("\tverdict"), "{tsv}");
+    let query = stdout_of(wiki_command(&repo, &["query", "a.rs"], Some(&wiki)));
+    assert_eq!(query, "## a.rs\nL1: a exists\n  `fn a()`\n1 entry hidden whose code does not support its claim.\n");
+    // Nothing is left to check.
+    let mut again = wiki_command(&repo, &["check"], Some(&wiki));
+    again.env("PATH", &path);
+    assert!(stdout_of(again).starts_with("checked 0 claims"));
+}
+
+#[test]
+fn check_refuses_bad_arguments() {
+    let dir = folder("check-usage");
+    let bad: [&[&str]; 5] = [&["--jobs", "0"], &["--limit", "x"], &["--model"], &["--model="], &["extra"]];
+    for args in bad {
+        let out = wiki_command(&dir, &[&["check"], args].concat(), None).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(err.contains("usage:"), "{args:?}: {err}");
+    }
+}

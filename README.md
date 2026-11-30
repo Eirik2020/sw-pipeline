@@ -178,7 +178,7 @@ Both use the same backend and the same web editor. The backend only answers requ
 
 ## Wiki
 
-The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`; unset, `run` and the `wiki` and `adr` commands use the factory's `wiki/<repo>/` (see Settings), and a run sets the variable for its blocks. For a command run by hand, `<repo>` is the folder name of the top level of the current git repository, or of the current folder outside git. So a linked worktree or a kept run worktree uses its own folder name (a command inside a run's `worktree` folder reads `wiki/worktree`), while `run --repo <subfolder>` names the wiki after the subfolder. There are three commands, `add`, `prune` and `query`; they run in the target repository (any folder of it):
+The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`; unset, `run` and the `wiki` and `adr` commands use the factory's `wiki/<repo>/` (see Settings), and a run sets the variable for its blocks. For a command run by hand, `<repo>` is the folder name of the top level of the current git repository, or of the current folder outside git. So a linked worktree or a kept run worktree uses its own folder name (a command inside a run's `worktree` folder reads `wiki/worktree`), while `run --repo <subfolder>` names the wiki after the subfolder. There are four commands, `add`, `prune`, `query` and `check`; they run in the target repository (any folder of it):
 
 ```
 ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki add < report.md
@@ -188,6 +188,9 @@ ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki prune
 ```
 ```
 ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki query [TERM...] [--path PREFIX]... [--limit N]
+```
+```
+ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki check [--all] [--model M] [--jobs N] [--limit N]
 ```
 
 The shipped pipeline uses the wiki in four places. The `research` and `plan` agents are wired to the `wiki` service, so they can run `wiki query`: research starts with it, and the planner tries it to settle open questions. The step `wiki-research` adds the cited facts of the research before the plan gets it, and `wiki-implement` adds those in the **Wiki** section of the implementer's report (and any other cited bullet in it) before `verify-pr`.
@@ -217,7 +220,7 @@ L120-134: `format_row` accepts any number of columns.
   `pub fn format_row(values: &[usize], width: usize, name: Option<&str>) -> String`
 ```
 
-An entry matches when any `TERM` is in its path, claim or code, ignoring case, or when its path starts with a `--path` prefix (relative to the repository root, case-sensitive). With neither terms nor prefixes the command prints an index instead: each file with its number of valid entries, then the total. At most `--limit` entries (default 40) are shown, followed by how many more matched. Everything after `--` is a term. When stale entries were hidden, the last line says how many. With the wiki off (`ISSUE2PR_WIKI` empty or `off`, or unset with no factory) the command prints `The wiki is off.`, and with no entries `The wiki is empty.`; neither is an error.
+An entry matches when any `TERM` is in its path, claim or code, ignoring case, or when its path starts with a `--path` prefix (relative to the repository root, case-sensitive). With neither terms nor prefixes the command prints an index instead: each file with its number of valid entries, then the total. At most `--limit` entries (default 40) are shown, followed by how many more matched. Everything after `--` is a term. When stale entries, or entries whose code does not support their claim (see `wiki check`), were hidden, the last lines say how many. With the wiki off (`ISSUE2PR_WIKI` empty or `off`, or unset with no factory) the command prints `The wiki is off.`, and with no entries `The wiki is empty.`; neither is an error.
 
 The entries are in `entries.tsv`: a header line, then one line per entry with these tab-separated columns. In the text columns a backslash, a tab and a newline are written as `\\`, `\t` and `\n`.
 
@@ -232,8 +235,13 @@ The entries are in `entries.tsv`: a header line, then one line per entry with th
 | `block` | `ISSUE2PR_BLOCK` |
 | `run` | `ISSUE2PR_RUN` |
 | `added` | Time added, in milliseconds since the Unix epoch |
+| `verdict` | What `wiki check` said: `supported`, `unsupported`, or empty when not checked yet |
 
-A file with the old eight columns (no `lines`) is still read, each row counting as 1 line, and the next write uses nine columns.
+A file with the old eight columns (no `lines`) is still read, each row counting as 1 line, and so is one with nine (no `verdict`), each row unchecked. The next write uses ten columns.
+
+`wiki check` asks a small model whether each entry's code supports its claim. A matching snippet proves the code is there, not that the claim is true. The model sees only the claim and its snippet: no path, no other entry, no file, no tools, no MCP servers and no CLAUDE.md (it runs with its own short system prompt in an empty folder). It answers `SUPPORTED` or `UNSUPPORTED` and one sentence why, and the verdict goes in the `verdict` column of every entry with that claim and snippet. By default only unchecked entries are asked; `--all` asks them all again. `--model` defaults to `haiku`, `--jobs` (calls at once) to 4, and `--limit` caps the number of calls. It runs `claude -p` with `ANTHROPIC_API_KEY` removed, so it always uses the subscription login, never API credits. Each judged claim prints one line (verdict, `path:line`, claim, reason), then a summary. Verdicts are saved every 10 claims and at the end, re-reading the file first, so a stop loses little and entries added meanwhile are kept. A failed call leaves its entry unchecked for the next run. Each call appends one JSON object to `checks.jsonl` in the wiki folder: time, model, path, line, claim, snippet, verdict, reason (or error), the raw reply, cost, usage and wall time.
+
+A verdict sticks while the entry's claim and snippet stay the same: `wiki add` of the same claim on the same code keeps it, and a new claim, or a claim or snippet that `wiki prune` rewrites, starts unchecked. `wiki query` hides `unsupported` entries; they stay in the file, and the query log counts them.
 
 Each query appends one JSON object to `queries.jsonl` in the same folder, so that runs can measure whether the wiki is used. Nothing is logged when the wiki is off or its folder does not exist. A query that cannot be logged is still answered, with a warning on stderr.
 
@@ -244,9 +252,10 @@ Each query appends one JSON object to `queries.jsonl` in the same folder, so tha
 | `block` | `ISSUE2PR_BLOCK`, or null |
 | `terms` | The terms, as given |
 | `paths` | The `--path` prefixes, as given |
-| `matched` | Valid entries that matched; for the index, all valid entries |
+| `matched` | Valid entries that matched; for the index, all valid entries (unsupported ones excluded in both) |
 | `shown` | Entries printed; 0 for the index |
 | `stale` | All stale entries in the wiki, whether or not they would match |
+| `unsupported` | All valid entries hidden because `wiki check` found their claim unsupported |
 
 ### Mapping a whole repository
 
