@@ -373,6 +373,27 @@ pub fn gate(report: &str, run_dir: Option<&Path>, max: usize) -> Result<Vec<(Pat
         .collect()
 }
 
+/// The gate's record of a stop, in the run folder.
+const STOP: &str = "gate-stop.json";
+
+/// Records that the gate in `block` stopped the run with `drafts` drafts in `<run_dir>/adr/`.
+pub fn record_stop(run_dir: &Path, block: &str, drafts: usize) -> Result<(), String> {
+    let file = run_dir.join(STOP);
+    let dir = run_dir.join(DIR);
+    let dir = std::path::absolute(&dir).map_err(|e| format!("{}: {e}", file.display()))?;
+    let record = json!({"block": block, "drafts": drafts, "drafts_dir": dir});
+    std::fs::write(&file, record.to_string()).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// The stop record, when the gate is what ended the run: the first failed `block_end`
+/// in `events` is the record's block.
+pub fn gate_stop(run_dir: &Path, events: &[Value]) -> Option<Value> {
+    let text = std::fs::read_to_string(run_dir.join(STOP)).ok()?;
+    let record: Value = serde_json::from_str(&text).ok()?;
+    let failed = events.iter().find(|e| e["event"] == "block_end" && e["ok"] == false)?;
+    (failed["block"] == record["block"] && record["drafts"].as_u64() > Some(0)).then_some(record)
+}
+
 /// An approved ADR in the store.
 struct Stored {
     id: String,
@@ -839,6 +860,19 @@ mod tests {
 
     fn rows(wiki: &Path) -> Vec<String> {
         fs::read_to_string(wiki.join("adr/approvals.tsv")).unwrap_or_default().lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_stop_counts_only_when_the_gate_ended_the_run() {
+        let run = folder("stop");
+        record_stop(&run, "gate", 2).unwrap();
+        let end = |block: &str, ok: bool| json!({"event": "block_end", "block": block, "ok": ok});
+        let events = [end("work", true), end("gate", false), end("outer", false)];
+        let stop = gate_stop(&run, &events).unwrap();
+        assert_eq!(stop, json!({"block": "gate", "drafts": 2, "drafts_dir": run.join("adr")}));
+        assert!(gate_stop(&run, &[end("work", false), end("gate", false)]).is_none());
+        assert!(gate_stop(&run, &[end("gate", true)]).is_none());
+        assert!(gate_stop(&folder("no-stop"), &events).is_none());
     }
 
     #[test]
