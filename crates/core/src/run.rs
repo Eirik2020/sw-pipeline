@@ -483,6 +483,14 @@ pub fn run(cfg: &Cfg, p: &Pipeline) -> Result<Vec<(String, String)>, String> {
 fn run_graph(cfg: &Cfg, p: &Pipeline) -> Result<Vec<(String, String)>, String> {
     precheck(cfg, p)?;
     let order = order(p)?;
+    // The blocks that will run, in order, so a viewer can show the whole pipeline up front.
+    let runnable: Vec<serde_json::Value> = order
+        .iter()
+        .filter_map(|id| p.block(id))
+        .filter(|b| !matches!(b.kind, Kind::Start | Kind::Pass | Kind::Fail | Kind::Service))
+        .map(|b| json!({ "block": b.id, "kind": b.kind }))
+        .collect();
+    cfg.emit("graph_start", json!({ "blocks": runnable }));
 
     let mut values: HashMap<(String, String), String> = HashMap::new();
     let mut sessions: HashMap<String, String> = HashMap::new();
