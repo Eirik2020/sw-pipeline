@@ -282,3 +282,38 @@ fn agents_cannot_use_tools_outside_their_services() {
     let implement = seen.lines().find(|l| l.contains("Implement the plan")).unwrap();
     assert!(implement.contains("--tools Read,Grep,Glob,Edit,Write,Bash --strict-mcp-config"), "{implement}");
 }
+
+#[test]
+fn task2code_takes_plain_text_and_needs_no_github() {
+    let dir = std::env::temp_dir().join(format!("issue2pr-test-task2code-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let folder = dir.join("calculator");
+    std::fs::create_dir_all(&folder).unwrap();
+    let log = dir.join("calls.log");
+    // Only the stub claude on the PATH: a gh call would fail the run.
+    let path = format!("{}:{}", stubs().display(), std::env::var("PATH").unwrap());
+    let pipeline = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pipelines/task2code.toml");
+    let out = Command::new(env!("CARGO_BIN_EXE_issue2pr"))
+        .args(["--pipeline"])
+        .arg(&pipeline)
+        .args(["run", "--repo"])
+        .arg(&folder)
+        .arg("Make me a calculator")
+        .env("PATH", path)
+        .env("ISSUE2PR_OUT", dir.join("out"))
+        .env("SW_FACTORY", dir.join("no-factory"))
+        .env("ISSUE2PR_WIKI", "off")
+        .env("STUB_LOG", &log)
+        .env("STUB_SIZE", "small")
+        .env("ISSUE2PR_WINDOW", "10000")
+        .env("ISSUE2PR_OVERHEAD", "2000")
+        .env("ISSUE2PR_JOB_BUDGET", "1200")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("issue2pr: PASS"), "{stderr}");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 3, "research, plan, implement: {calls}");
+    assert!(!calls.contains("gh "), "no GitHub tools: {calls}");
+}
