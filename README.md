@@ -178,7 +178,7 @@ Both use the same backend and the same web editor. The backend only answers requ
 
 ## Wiki
 
-The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`; unset, `run` and the `wiki` and `adr` commands use the factory's `wiki/<repo>/` (see Settings), and a run sets the variable for its blocks. For a command run by hand, `<repo>` is the folder name of the top level of the current git repository, or of the current folder outside git. So a linked worktree or a kept run worktree uses its own folder name (a command inside a run's `worktree` folder reads `wiki/worktree`), while `run --repo <subfolder>` names the wiki after the subfolder. There are three commands, `add`, `prune` and `query`; they run in the target repository (any folder of it):
+The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`; unset, `run` and the `wiki`, `map` and `adr` commands use the factory's `wiki/<repo>/` (see Settings), and a run sets the variable for its blocks. For a command run by hand, `<repo>` is the folder name of the top level of the current git repository, or of the current folder outside git. So a linked worktree or a kept run worktree uses its own folder name (a command inside a run's `worktree` folder reads `wiki/worktree`), while `run --repo <subfolder>` names the wiki after the subfolder. There are three commands, `add`, `prune` and `query`; they run in the target repository (any folder of it):
 
 ```
 ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki add < report.md
@@ -247,6 +247,30 @@ Each query appends one JSON object to `queries.jsonl` in the same folder, so tha
 | `matched` | Valid entries that matched; for the index, all valid entries |
 | `shown` | Entries printed; 0 for the index |
 | `stale` | All stale entries in the wiki, whether or not they would match |
+
+### Mapping a whole repository
+
+The wiki can also be built for a whole repository from its code alone, without trusting its docs (design: `designs/repo-mapper.md` in the project files). The first part is the skeleton, which involves no model:
+
+```
+issue2pr map units [--repo DIR] [--split N] [--stdout]
+issue2pr map coverage [--repo DIR] [--json]
+```
+
+`map units` cuts the repository (`--repo`, else the current folder) into units and writes `units.tsv` in its wiki folder, or to stdout with `--stdout`. It takes the files git lists (tracked, and untracked ones that are not ignored) and leaves out prose (Markdown, plain text, reStructuredText and the like, README, LICENSE, CHANGELOG, and anything under `docs/` or `doc/`), lock files, binaries and empty files; manifests such as `Cargo.toml`, `package.json` and `requirements*.txt` are kept. Each file is one unit, unless it is estimated above `--split` tokens (default 50000, or `ISSUE2PR_MAP_SPLIT`). Such a Rust file is cut into its items with tree-sitter, and an item still above the budget (an impl, a trait, an inline module) into its own items; any other file is cut into chunks of whole lines. A unit that cannot be cut further is kept with a warning. Rust units get the units they use, from `use` declarations, paths, called functions, types and capitalised names, resolved through the crates and modules of the repository's `Cargo.toml` files (module files by the usual `src/` layout; `#[path]` and macros are not followed). Names from outside the repository, and method calls on values, are not resolved.
+
+`units.tsv` has a header line, then one unit per line, tab-separated:
+
+| Column | What it holds |
+|---|---|
+| `id` | `path` for a whole file, `path#name` for an item (`path#Type`, `path#Type::method`, `path#impl Trait for Type`, `path#tests::it` in an inline module), `path#L<first>-<last>` for a chunk; `~2`, `~3` mark repeats. Never holds a tab or a comma |
+| `path` | The file, relative to the repository root |
+| `first_line`, `last_line` | The lines, from 1, inclusive; an item's attributes and doc comments count |
+| `kind` | `file`, `manifest`, `module` (a whole Rust file or an inline module), `fn`, `type` (struct, enum, union, type alias, trait), `impl`, `test` (a `#[test]` function, a `#[cfg(test)]` module, or a file under `tests/` or `benches/`), or `item` (const, static, `macro_rules!`) |
+| `tokens` | The estimated tokens of its lines (characters / 4) |
+| `deps` | The ids of the units it uses, comma-separated, empty for none |
+
+`map coverage` reads `units.tsv` and `entries.tsv`, checks each entry against the code, and prints the share of units (and of their tokens) that at least one valid entry cites, then each unit none cites. An entry cites a unit when its lines, where its code is now, overlap the unit's lines. Stale entries do not count, nor do entries whose `verdict` column, when `entries.tsv` has one, is `unsupported`. When the mapping ledger `map-jobs.tsv` is in the wiki folder, each uncited unit also shows its last state there, and the count of uncited units marked `done` or `empty` is printed. `--json` prints the same as a JSON object.
 
 ## ADRs
 
