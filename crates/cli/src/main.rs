@@ -7,7 +7,7 @@ use pipeline::run::{run, Cfg};
 use pipeline::telemetry::{self, now_ms, Telemetry};
 use serde_json::json;
 use pipeline::workspace::{self, Workspace};
-use pipeline::{adr, analysis, chart, signature, subsystem, validate, wiki, Pipeline};
+use pipeline::{adr, analysis, chart, claims, signature, subsystem, validate, wiki, Pipeline};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -30,6 +30,9 @@ const USAGE: &str = "usage:
                                                drop weak (one-word) fragments, merge duplicates
   issue2pr wiki query [TERM...] [--path PREFIX]... [--limit N]
                                                show the valid wiki entries that match, or an index
+  issue2pr wiki check [--all] [--model M] [--jobs N] [--limit N]
+                                               ask a small model (haiku) whether each unchecked
+                                               entry's snippet supports its claim; keep the verdict
   issue2pr adr gate                            pass a report on stdin on; with ADR drafts, save
                                                them and stop (exit 1)
   issue2pr adr approve <draft-file> [--note TEXT]
@@ -359,8 +362,58 @@ fn wiki_cmd(args: &[String]) {
             }
             println!("{}", r.text);
         }
+        ["check", ..] => {
+            let opts = parse_check(&args[1..]);
+            let Some(folder) = folder else {
+                println!("The wiki is off.");
+                return;
+            };
+            let print = |line: &str| println!("{line}");
+            let r = claims::check(&folder, &opts, &print).unwrap_or_else(|e| die(&e));
+            println!(
+                "checked {} claims with {}: {} supported, {} unsupported, {} failed; {} unchecked left",
+                r.checked, opts.model, r.supported, r.unsupported, r.failed, r.unchecked
+            );
+        }
         _ => die(USAGE),
     }
+}
+
+/// Reads `wiki check`'s arguments.
+fn parse_check(args: &[String]) -> claims::Options {
+    let usage = |what: String| -> ! { die(&format!("{what}\n{USAGE}")) };
+    let mut opts = claims::Options {
+        program: PathBuf::from("claude"),
+        model: "haiku".into(),
+        all: false,
+        limit: None,
+        jobs: 4,
+        timeout: std::time::Duration::from_secs(180),
+    };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--all" {
+            opts.all = true;
+            continue;
+        }
+        let Some(flag) = arg.strip_prefix("--") else { usage(format!("unexpected argument `{arg}`")) };
+        let (name, inline) = match flag.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (flag, None),
+        };
+        if !matches!(name, "model" | "jobs" | "limit") {
+            usage(format!("unknown option `{arg}`"));
+        }
+        let value = inline.or_else(|| it.next().cloned()).unwrap_or_else(|| usage(format!("--{name} needs a value")));
+        let number = || value.parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or_else(|| usage(format!("--{name} {value} is not a positive number")));
+        match name {
+            "model" if value.trim().is_empty() => usage("--model is empty".into()),
+            "model" => opts.model = value.clone(),
+            "jobs" => opts.jobs = number(),
+            _ => opts.limit = Some(number()),
+        }
+    }
+    opts
 }
 
 /// Reads `adr query`'s arguments: terms, `--path` (repeated) and `--archive`. After `--`,
