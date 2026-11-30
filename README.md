@@ -177,7 +177,7 @@ Both use the same backend and the same web editor. The backend only answers requ
 
 ## Wiki
 
-The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`; a run picks the folder (see Settings) and sets the variable for its blocks. There are three commands, `add`, `prune` and `query`; they run in the target repository (any folder of it):
+The wiki keeps facts about a repository, each tied to the code it cites, so that they can outlive the run that found them. It is a folder, one per target repository (such as `sw-factory/wiki/<repo>/`), named by `ISSUE2PR_WIKI`; unset, `run` and the `wiki` and `adr` commands use the factory's `wiki/<repo>/` (see Settings), and a run sets the variable for its blocks. For a command run by hand, `<repo>` is the folder name of the top level of the current git repository, or of the current folder outside git. So a linked worktree or a kept run worktree uses its own folder name (a command inside a run's `worktree` folder reads `wiki/worktree`), while `run --repo <subfolder>` names the wiki after the subfolder. There are three commands, `add`, `prune` and `query`; they run in the target repository (any folder of it):
 
 ```
 ISSUE2PR_WIKI=/path/to/sw-factory/wiki/my-repo issue2pr wiki add < report.md
@@ -216,7 +216,7 @@ L120-134: `format_row` accepts any number of columns.
   `pub fn format_row(values: &[usize], width: usize, name: Option<&str>) -> String`
 ```
 
-An entry matches when any `TERM` is in its path, claim or code, ignoring case, or when its path starts with a `--path` prefix (relative to the repository root, case-sensitive). With neither terms nor prefixes the command prints an index instead: each file with its number of valid entries, then the total. At most `--limit` entries (default 40) are shown, followed by how many more matched. Everything after `--` is a term. When stale entries were hidden, the last line says how many. With the wiki off (`ISSUE2PR_WIKI` unset, empty or `off`) the command prints `The wiki is off.`, and with no entries `The wiki is empty.`; neither is an error.
+An entry matches when any `TERM` is in its path, claim or code, ignoring case, or when its path starts with a `--path` prefix (relative to the repository root, case-sensitive). With neither terms nor prefixes the command prints an index instead: each file with its number of valid entries, then the total. At most `--limit` entries (default 40) are shown, followed by how many more matched. Everything after `--` is a term. When stale entries were hidden, the last line says how many. With the wiki off (`ISSUE2PR_WIKI` empty or `off`, or unset with no factory) the command prints `The wiki is off.`, and with no entries `The wiki is empty.`; neither is an error.
 
 The entries are in `entries.tsv`: a header line, then one line per entry with these tab-separated columns. In the text columns a backslash, a tab and a newline are written as `\\`, `\t` and `\n`.
 
@@ -271,7 +271,7 @@ Supersedes: ADR-004
 
 The statuses are `accepted`, `promoted`, `superseded` and `rejected`. `Tags` and `Paths` are comma-separated and required, and a path ending in `/` covers a folder. The `Supersedes` and `Promoted to: <path>` lines are optional; a draft can carry `Promoted to`, and no command adds it. All four sections are required, and no other `## ` heading is allowed. A file may have at most `ISSUE2PR_ADR_BYTES` bytes.
 
-Like `wiki`, the `adr` commands need no pipeline file, and use the wiki folder in `ISSUE2PR_WIKI`.
+Like `wiki`, the `adr` commands need no pipeline file, and use the same wiki folder as the `wiki` commands (`ISSUE2PR_WIKI`, else the factory's).
 
 ### Drafts and the gate
 
@@ -401,7 +401,7 @@ sw-factory/
 
 Everything a run leaves goes in its run folder: the git worktree, the agents' scratch files and Claude Code's caches (`tmp/` and `cache/`, as each agent gets `TMPDIR` and `XDG_CACHE_HOME` there), and, moved there when the run ends, Claude Code's own transcript, file-history and session-env files for the run's sessions (`claude/`). `issue2pr tidy` does the same for runs made before this. Claude Code's login and settings stay in `~/.claude`.
 
-Settings for one target repository go in a `[repos.NAME]` table of `settings.toml`, where NAME is the repository's folder name. They apply only to runs on that repository and win over the file's top-level settings; the environment still wins over both:
+Settings for one target repository go in a `[repos.NAME]` table of `settings.toml`, where NAME is the repository's folder name. They apply to runs on that repository and to `wiki` and `adr` commands run in it, and win over the file's top-level settings; the environment still wins over both:
 
 ```toml
 ISSUE2PR_MODEL = "sonnet"
@@ -439,5 +439,5 @@ The factory is `SW_FACTORY`, or else a folder named `sw-factory` next to this ch
 | `ISSUE2PR_GENERATED` | unset | Path patterns of generated files for `analyze` (`*` within a folder, `**` across folders), a TOML array or a space-separated list; best set per repository in `[repos.NAME]` |
 | `ISSUE2PR_OTEL_ENDPOINT` | unset | OTLP endpoint for Claude Code's OpenTelemetry export |
 | `ISSUE2PR_OTEL_PROTOCOL` | `grpc` | OTLP protocol (`grpc`, `http/protobuf` or `http/json`) |
-| `ISSUE2PR_WIKI` | factory `wiki/<repo>/`, else off | Wiki folder; `off` or empty disables it. A relative path is relative to the current folder. A run creates the folder if it is missing. The `wiki` commands run by hand have no default: they are off when it is unset, and the `adr` commands other than `gate` fail |
+| `ISSUE2PR_WIKI` | factory `wiki/<repo>/`, else off | Wiki folder; `off` or empty disables it. A relative path is relative to the current folder. A run creates the folder if it is missing. The `wiki` and `adr` commands run by hand use the same default and create nothing when only reading. With the wiki off, the `wiki` commands say so, and the `adr` commands other than `gate` fail |
 | `ISSUE2PR_ADR_BYTES` | 12000 | Largest size of one ADR file or draft, in bytes (see ADRs) |
