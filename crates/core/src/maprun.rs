@@ -21,9 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-pub const UNITS: &str = "units.tsv";
 pub const LEDGER: &str = "map-jobs.tsv";
-const UNITS_HEADER: &str = "id\tpath\tfirst_line\tlast_line\tkind\ttokens\tdeps";
 const LEDGER_HEADER: &str = "unit\tstate\tjob\trun\tattempts\tnote";
 /// The wiki's `block` column for entries the mapper adds.
 pub const BLOCK: &str = "mapper";
@@ -40,7 +38,7 @@ fn log(msg: &str) {
     telemetry::log(&format!("map: {msg}"));
 }
 
-/// One unit of `units.tsv`.
+/// One unit of `units.tsv` (see `map::Unit`), or a part of one made by splitting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
     pub id: String,
@@ -52,40 +50,10 @@ pub struct Unit {
     pub deps: Vec<String>,
 }
 
-/// Reads `units.tsv`: the header, then one unit per line.
-pub fn read_units(text: &str) -> Result<Vec<Unit>, String> {
-    let mut lines = text.lines().enumerate();
-    match lines.next() {
-        Some((_, h)) if h.trim_end_matches('\r') == UNITS_HEADER => {}
-        _ => return Err(format!("{UNITS}:1: the header is not `{}`", UNITS_HEADER.replace('\t', " "))),
+impl From<crate::map::Unit> for Unit {
+    fn from(u: crate::map::Unit) -> Unit {
+        Unit { id: u.id, path: u.path, first: u.first_line, last: u.last_line, kind: u.kind, tokens: u.tokens, deps: u.deps }
     }
-    let mut units = Vec::new();
-    for (i, line) in lines {
-        let line = line.trim_end_matches('\r');
-        if line.trim().is_empty() {
-            continue;
-        }
-        let f: Vec<&str> = line.split('\t').collect();
-        let at = |what: &str| format!("{UNITS}:{}: {what}", i + 1);
-        if f.len() != 7 {
-            return Err(at(&format!("{} fields, not 7", f.len())));
-        }
-        let num = |s: &str, name: &str| s.parse::<usize>().map_err(|_| at(&format!("{name} `{s}` is not a number")));
-        let (first, last) = (num(f[2], "first_line")?, num(f[3], "last_line")?);
-        if first == 0 || last < first {
-            return Err(at(&format!("lines {first}-{last} are not a range")));
-        }
-        units.push(Unit {
-            id: f[0].into(),
-            path: f[1].into(),
-            first,
-            last,
-            kind: f[4].into(),
-            tokens: num(f[5], "tokens")?,
-            deps: f[6].split(',').map(str::trim).filter(|d| !d.is_empty() && *d != "-").map(String::from).collect(),
-        });
-    }
-    Ok(units)
 }
 
 /// Where a unit is in the mapping.
@@ -595,7 +563,8 @@ impl Watch {
     }
 }
 
-/// Removes the files mapping agents must not read: prose, docs, licences. Returns how many.
+/// Removes the files mapping agents must not read (`map::is_prose`: prose, docs, licences).
+/// Returns how many files and folders.
 pub fn scrub(ws: &Path) -> Result<usize, String> {
     let mut n = 0;
     let mut dirs = vec![ws.to_path_buf()];
@@ -613,21 +582,13 @@ pub fn scrub(ws: &Path) -> Result<usize, String> {
                 } else {
                     dirs.push(path);
                 }
-            } else if is_prose(&name) {
+            } else if path.strip_prefix(ws).is_ok_and(|rel| crate::map::is_prose(&rel.to_string_lossy())) {
                 fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 n += 1;
             }
         }
     }
     Ok(n)
-}
-
-/// Whether a file name (lower case) is prose.
-fn is_prose(name: &str) -> bool {
-    const EXT: &[&str] = &["md", "markdown", "mdx", "rst", "txt", "adoc", "asciidoc", "org", "rtf", "pdf"];
-    const STEMS: &[&str] = &["readme", "license", "licence", "copying", "changelog", "changes", "contributing", "authors", "notice", "codeowners", "history"];
-    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-    EXT.contains(&ext) || STEMS.contains(&stem) || STEMS.iter().any(|s| name.starts_with(&format!("{s}-")))
 }
 
 /// Blanks the whole-line comments of the code files under `ws`, keeping every line in its
@@ -767,9 +728,7 @@ pub struct Summary {
 pub fn run(o: &Opts) -> Result<Summary, String> {
     let top = PathBuf::from(git(&o.repo, &["rev-parse", "--show-toplevel"]).map_err(|e| format!("map run needs a git repository: {e}"))?);
     let head = git(&top, &["rev-parse", "HEAD"])?;
-    let units_text = fs::read_to_string(o.wiki.join(UNITS))
-        .map_err(|e| format!("{}: {e} (run `issue2pr map units` first)", o.wiki.join(UNITS).display()))?;
-    let units = read_units(&units_text)?;
+    let units: Vec<Unit> = crate::map::read_units(&o.wiki)?.into_iter().map(Unit::from).collect();
     let ledger_path = o.wiki.join(LEDGER);
     let mut ledger = Ledger::load(&ledger_path)?;
     ledger.sync(&units);
@@ -1063,17 +1022,6 @@ mod tests {
     }
 
     #[test]
-    fn units_read_with_their_deps() {
-        let t = format!("{UNITS_HEADER}\nsrc/a.rs#f\tsrc/a.rs\t3\t9\tfn\t40\tsrc/b.rs#g,src/c.rs\nsrc/b.rs\tsrc/b.rs\t1\t20\tfile\t80\t\n");
-        let u = read_units(&t).unwrap();
-        assert_eq!(u.len(), 2);
-        assert_eq!(u[0].deps, vec!["src/b.rs#g", "src/c.rs"]);
-        assert!(u[1].deps.is_empty());
-        assert!(read_units("id\tpath\n").is_err());
-        assert!(read_units(&format!("{UNITS_HEADER}\nx\tx\t5\t2\tfn\t1\t\n")).unwrap_err().contains("not a range"));
-    }
-
-    #[test]
     fn leaves_come_first_and_cycles_do_not_hang() {
         let u = vec![unit("top", &["mid"]), unit("mid", &["leaf", "outside"]), unit("leaf", &[])];
         let order: Vec<&str> = leaves_first(&u).into_iter().map(|i| u[i].id.as_str()).collect();
@@ -1155,16 +1103,6 @@ mod tests {
         let src = "// head\nfn a() {} // tail stays\n/* one\n two */\nlet x = 1;\n/** doc */\n";
         assert_eq!(blank(src, Style::Slash), "\nfn a() {} // tail stays\n\n\nlet x = 1;\n\n");
         assert_eq!(blank("#!/bin/sh\n# c\necho # not\n", Style::Hash), "#!/bin/sh\n\necho # not\n");
-    }
-
-    #[test]
-    fn prose_names() {
-        for n in ["readme.md", "license", "license-mit", "notes.txt", "changelog"] {
-            assert!(is_prose(n), "{n}");
-        }
-        for n in ["main.rs", "cargo.toml", "build.sh"] {
-            assert!(!is_prose(n), "{n}");
-        }
     }
 
     #[test]

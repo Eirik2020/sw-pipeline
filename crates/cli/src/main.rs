@@ -7,7 +7,7 @@ use pipeline::run::{run, Cfg};
 use pipeline::telemetry::{self, now_ms, Telemetry};
 use serde_json::json;
 use pipeline::workspace::{self, Workspace};
-use pipeline::{adr, analysis, chart, claims, signature, subsystem, validate, wiki, Pipeline};
+use pipeline::{adr, analysis, chart, claims, map, signature, subsystem, validate, wiki, Pipeline};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -33,6 +33,12 @@ const USAGE: &str = "usage:
   issue2pr wiki check [--all] [--model M] [--jobs N] [--limit N]
                                                ask a small model (haiku) whether each unchecked
                                                entry's snippet supports its claim; keep the verdict
+  issue2pr map units [--repo DIR] [--split N] [--stdout]
+                                               cut the repository into units (whole files, or the
+                                               symbols of a file above N tokens) and write units.tsv
+                                               in its wiki folder
+  issue2pr map coverage [--repo DIR] [--json]  the share of units.tsv that valid wiki entries cite,
+                                               and the units none cites
   issue2pr map run [--repo DIR] [--since COMMIT] [--blank-comments] [--max-jobs N] [--plan]
                                                map the units of units.tsv into the wiki, one fresh
                                                agent per budgeted job, stopped before it would compact
@@ -419,6 +425,123 @@ fn parse_check(args: &[String]) -> claims::Options {
     opts
 }
 
+/// The repository a `map` command works on (`--repo`, else the current folder): its top-level
+/// folder and the name its wiki folder and settings go by.
+fn map_repo(args: &[String]) -> (PathBuf, String) {
+    let dir = args
+        .iter()
+        .position(|a| a == "--repo")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from)
+        .or_else(|| args.iter().find_map(|a| a.strip_prefix("--repo=").map(PathBuf::from)))
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let top = git(&dir, &["rev-parse", "--show-toplevel"]).map_or(dir, PathBuf::from);
+    let top = fs::canonicalize(&top).unwrap_or(top);
+    let name = folder_name(&top);
+    (top, name)
+}
+
+/// `map units` and `map coverage`.
+fn map_cmd(args: &[String]) {
+    let usage = |what: String| -> ! { die(&format!("{what}\n{USAGE}")) };
+    let Some(sub) = args.first().map(String::as_str) else { usage("map needs units or coverage".into()) };
+    let (mut split, mut stdout, mut as_json) = (env_or("ISSUE2PR_MAP_SPLIT", map::DEFAULT_SPLIT), false, false);
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (a.as_str(), None),
+        };
+        let mut value = || inline.clone().or_else(|| it.next().cloned()).unwrap_or_else(|| usage(format!("{name} needs a value")));
+        match (sub, name) {
+            (_, "--repo") => {
+                value();
+            }
+            ("units", "--split") => {
+                let v = value();
+                split = v.parse().ok().filter(|&n| n > 0).unwrap_or_else(|| usage(format!("--split {v} is not a positive number")));
+            }
+            ("units", "--stdout") => stdout = true,
+            ("coverage", "--json") => as_json = true,
+            _ => usage(format!("unknown option {a} for map {sub}")),
+        }
+    }
+    let (repo, name) = map_repo(&args[1..]);
+    let factory = Factory::locate(&repo_root());
+    let folder = wiki::folder(env::var_os("ISSUE2PR_WIKI").as_deref(), factory.as_ref().map(|f| f.root.as_path()), &name);
+    match sub {
+        "units" => {
+            let files = map::files(&repo).unwrap_or_else(|e| die(&e));
+            let sk = map::skeleton(&repo, &files, split);
+            let mut skipped: std::collections::BTreeMap<&str, usize> = Default::default();
+            for (_, why) in &sk.skipped {
+                *skipped.entry(why).or_default() += 1;
+            }
+            let skipped: Vec<String> = skipped.iter().map(|(why, n)| format!("{n} {why}")).collect();
+            let tokens: usize = sk.units.iter().map(|u| u.tokens).sum();
+            let cut = sk.units.iter().filter(|u| u.id.contains('#')).map(|u| &u.path).collect::<std::collections::BTreeSet<_>>().len();
+            let summary = format!(
+                "{} units (~{tokens} tokens) from {} files, {cut} of them cut at {split} tokens; left out: {}",
+                sk.units.len(),
+                files.len() - sk.skipped.len(),
+                if skipped.is_empty() { "none".to_string() } else { skipped.join(", ") }
+            );
+            for id in &sk.oversized {
+                eprintln!("issue2pr: WARNING: {id} is above {split} tokens and cannot be cut further");
+            }
+            if stdout {
+                let _ = std::io::stdout().write_all(map::render(&sk.units).as_bytes());
+                eprintln!("issue2pr: {summary}");
+                return;
+            }
+            let Some(folder) = folder else { die("the wiki is off (ISSUE2PR_WIKI is off or empty, or unset with no factory); use --stdout") };
+            let file = map::write_units(&folder, &sk.units).unwrap_or_else(|e| die(&e));
+            println!("{}: {summary}", file.display());
+        }
+        "coverage" => {
+            let Some(folder) = folder else { die("the wiki is off (ISSUE2PR_WIKI is off or empty, or unset with no factory)") };
+            let c = map::coverage(&folder, &repo).unwrap_or_else(|e| die(&e));
+            let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { a as f64 * 100.0 / b as f64 };
+            if as_json {
+                let uncited: Vec<_> = c
+                    .uncited
+                    .iter()
+                    .map(|u| json!({"id": u.id, "kind": u.kind, "tokens": u.tokens, "state": c.state(&u.id)}))
+                    .collect();
+                let out = json!({
+                    "units": c.units, "cited": c.cited, "tokens": c.tokens, "cited_tokens": c.cited_tokens,
+                    "entries": {"valid": c.valid_entries, "stale": c.stale_entries, "unsupported": c.unsupported_entries, "outside_units": c.outside_entries},
+                    "mapped_uncited": c.ledger.as_ref().map(|_| c.mapped_uncited()),
+                    "uncited": uncited,
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                return;
+            }
+            let mut text = format!(
+                "cited: {}/{} units ({:.1}%), ~{}/{} tokens ({:.1}%)\n",
+                c.cited, c.units, pct(c.cited, c.units), c.cited_tokens, c.tokens, pct(c.cited_tokens, c.tokens)
+            );
+            text += &format!(
+                "entries: {} valid ({} outside any unit), {} stale, {} unsupported\n",
+                c.valid_entries, c.outside_entries, c.stale_entries, c.unsupported_entries
+            );
+            if c.ledger.is_some() {
+                text += &format!("uncited but mapped (done or empty in {}): {}\n", map::JOBS, c.mapped_uncited());
+            }
+            if !c.uncited.is_empty() {
+                text += &format!("uncited units (id, kind, tokens{}):\n", if c.ledger.is_some() { ", ledger state" } else { "" });
+                for u in &c.uncited {
+                    let state = c.state(&u.id).map(|s| format!("\t{s}")).unwrap_or_default();
+                    text += &format!("  {}\t{}\t{}{state}\n", u.id, u.kind, u.tokens);
+                }
+            }
+            // A closed pipe (`| head`) is not an error.
+            let _ = std::io::stdout().write_all(text.as_bytes());
+        }
+        _ => usage(format!("unknown map command {sub}")),
+    }
+}
+
 /// Reads `adr query`'s arguments: terms, `--path` (repeated) and `--archive`. After `--`,
 /// everything is a term. Returns the terms, the paths and whether to search the archive.
 fn parse_adr_query(args: &[String]) -> (Vec<String>, Vec<String>, bool) {
@@ -657,12 +780,9 @@ fn settings_repo_name(args: &[String]) -> Option<String> {
         args.drain(i..args.len().min(i + 2));
     }
     if args.first().map(String::as_str) == Some("map") {
-        if let Some(i) = args.iter().position(|a| a == "--repo") {
-            let dir = fs::canonicalize(args.get(i + 1)?).ok()?;
-            return Some(folder_name(&dir));
-        }
+        return Some(map_repo(&args[1..]).1);
     }
-    matches!(args.first().map(String::as_str), Some("wiki" | "adr" | "map")).then(current_repo_name)
+    matches!(args.first().map(String::as_str), Some("wiki" | "adr")).then(current_repo_name)
 }
 
 fn main() {
@@ -689,6 +809,7 @@ fn main() {
         Some("map") if args.get(1).map(String::as_str) == Some("run") => return map_run_cmd(&args[2..]),
         Some("wiki") => return wiki_cmd(&args[1..]),
         Some("adr") => return adr_cmd(&args[1..]),
+        Some("map") => return map_cmd(&args[1..]),
         _ => {}
     }
     let p = load(&pipeline_path);
