@@ -11,6 +11,7 @@ See [docs/design.md](docs/design.md) for the decisions behind it.
 | Path | What it is |
 |---|---|
 | `pipelines/issue2pr.toml` | The pipeline: blocks, ports and lines. This is the source of truth. |
+| `pipelines/task2code.toml` | `task2code(task) -> report`: a plain-text request in, code in the `--repo` folder out. No GitHub, no PR; a folder that is not a git repository is worked on in place. Its implementer uses the `builder` skill. |
 | `crates/core` | Rust library: model, validation, chart export, headless runner. No UI code. |
 | `crates/cli` | `issue2pr`: run, validate or chart a pipeline from the terminal. |
 | `crates/server` | `sw-server`: HTTP/JSON API plus live run events. No UI code. |
