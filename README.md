@@ -315,7 +315,7 @@ Every run records what happened in its artifact folder, so runs can be analysed 
 | File | What it holds |
 |---|---|
 | `run.log` | Every `issue2pr:` log line of the run. |
-| `events.jsonl` | One JSON object per event, written as it happens, so a stopped run keeps what it got to. Events: `block_start`, `block_end` (time, outputs with sizes and where each goes downstream), `step` (command, exit code, time), `agent_call`, `context`, `compaction`, `feedback`, `pass`. |
+| `events.jsonl` | One JSON object per event, written as it happens, so a stopped run keeps what it got to. Events: `graph_start` (first: the blocks that will run, in order; a subsystem emits its own, with its `scope`), `block_start`, `block_end` (time, outputs with sizes and where each goes downstream), `step` (command, exit code, time), `agent_call`, `context`, `compaction`, `feedback`, `pass`. |
 | `run.json` | The summary: result, timing, inputs, model, settings, the sw-pipeline commit, the pipeline file's git hash, the target's remote and base commit, the wiki folder (`wiki`, null when off), per-agent totals, every block, and the outcome. |
 | `<call>.jsonl` | Every message of one agent call, from `claude --output-format stream-json`: each tool call and result, and each request's token usage. `<call>.json` is the final result message. |
 | `<call>.prompt.md`, `<call>.stdin.md`, `<call>.out.md` | What each agent call was asked, what it got on stdin, and its answer. Calls are named after the block, plus `-compactN` or `-feedbackN`. |

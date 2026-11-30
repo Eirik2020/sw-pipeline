@@ -173,6 +173,12 @@ fn a_run_records_its_events_contexts_and_summary() {
     assert!(run["summary"]["wiki"].is_null(), "{}", run["summary"]);
 
     let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+    // The first event lists the blocks that will run, in order.
+    let first: serde_json::Value = serde_json::from_str(events.lines().next().unwrap()).unwrap();
+    assert_eq!(first["event"], "graph_start");
+    let order: Vec<&str> = first["blocks"].as_array().unwrap().iter().map(|b| b["block"].as_str().unwrap()).collect();
+    assert!(order.iter().position(|b| *b == "research") < order.iter().position(|b| *b == "plan"), "{order:?}");
+    assert!(!order.contains(&"issue"), "start blocks do not run: {order:?}");
     let calls: Vec<serde_json::Value> = events
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
