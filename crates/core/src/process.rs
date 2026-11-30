@@ -106,3 +106,90 @@ pub fn run_tee(
     };
     Ok(Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
 }
+
+/// How a watched process ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// It exited on its own.
+    Exited(ExitStatus),
+    /// The line handler asked to stop it, and it was stopped.
+    Stopped,
+    /// It ran past the time limit and was stopped.
+    TimedOut,
+}
+
+/// Starts `cmd`, writes `input` to its stdin, and hands each stdout line to `on_line` as it
+/// arrives (also copied to `tee`). When `on_line` returns false, the process and everything it
+/// started is stopped at once. Stderr goes to ours.
+pub fn run_lines(
+    cmd: &mut Command,
+    input: &[u8],
+    limit: Duration,
+    what: &str,
+    tee: Option<&std::path::Path>,
+    mut on_line: impl FnMut(&str) -> bool,
+) -> Result<Ended, String> {
+    use std::io::BufRead;
+    let mut tee = match tee {
+        Some(p) => Some(std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?),
+        None => None,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start {what}: {e}"))?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let input = input.to_vec();
+    thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let start = Instant::now();
+    let stop = |child: &mut Child| {
+        kill_group(child);
+        let _ = child.wait();
+    };
+    loop {
+        let left = limit.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            stop(&mut child);
+            return Ok(Ended::TimedOut);
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(200))) {
+            Ok(line) => {
+                if let Some(f) = tee.as_mut() {
+                    let _ = writeln!(f, "{line}");
+                }
+                if !on_line(&line) {
+                    stop(&mut child);
+                    return Ok(Ended::Stopped);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            // Stdout is closed: the process has ended or is about to.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    loop {
+        match child.try_wait().map_err(|e| format!("{what}: {e}"))? {
+            Some(status) => return Ok(Ended::Exited(status)),
+            None if start.elapsed() >= limit => {
+                stop(&mut child);
+                return Ok(Ended::TimedOut);
+            }
+            None => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}

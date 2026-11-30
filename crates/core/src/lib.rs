@@ -9,6 +9,7 @@ pub mod claude_files;
 pub mod factory;
 pub mod function;
 pub mod map;
+pub mod maprun;
 pub mod model;
 pub mod overhead;
 pub mod package;
