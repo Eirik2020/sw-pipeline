@@ -64,6 +64,35 @@ fn wiki_cell(wiki: &Value) -> String {
     }
 }
 
+const WAITING: &str = "waiting_for_approval";
+
+/// The `result` cell: a run waiting at the ADR gate also shows its number of drafts.
+fn result_cell(run: &Value) -> String {
+    let result = run["result"].as_str().unwrap_or("?");
+    match run["summary"]["adr"]["drafts"].as_u64() {
+        Some(n) if result == WAITING => format!("{result} ({n})"),
+        _ => result.to_string(),
+    }
+}
+
+/// The footer's pass count. Runs waiting for approval are counted apart, and are not in
+/// the pass percentage.
+fn pass_summary(runs: &[&Value]) -> String {
+    let passed = runs.iter().filter(|r| r["result"] == "pass").count();
+    let stops: Vec<&&Value> = runs.iter().filter(|r| r["result"] == WAITING).collect();
+    let waiting = stops.len();
+    let drafts: u64 = stops.iter().filter_map(|r| r["summary"]["adr"]["drafts"].as_u64()).sum();
+    let others = runs.len() - waiting;
+    let percent = |of: usize| format!("{:.0}%", passed as f64 * 100.0 / of as f64);
+    if waiting == 0 {
+        format!("{passed} passed ({})", percent(runs.len()))
+    } else if others == 0 {
+        format!("0 passed, {waiting} waiting for approval ({drafts} drafts)")
+    } else {
+        format!("{passed} passed ({} of {others} not waiting), {waiting} waiting for approval ({drafts} drafts)", percent(others))
+    }
+}
+
 /// The run table, and averages under it.
 pub fn report(root: &Path, last: usize, as_json: bool) -> String {
     let all = runs(root);
@@ -121,7 +150,7 @@ pub fn report(root: &Path, last: usize, as_json: bool) -> String {
             r["started"].as_u64().map(utc).unwrap_or_default(),
             r["repo"].as_str().unwrap_or("").to_string(),
             inputs,
-            r["result"].as_str().unwrap_or("?").to_string(),
+            result_cell(r),
             secs(r["duration_ms"].as_u64()),
             turns,
             k(s["peak_context"].as_u64()),
@@ -150,15 +179,14 @@ pub fn report(root: &Path, last: usize, as_json: bool) -> String {
         }
     }
     let n = shown.len();
-    let passed = shown.iter().filter(|r| r["result"] == "pass").count();
     let avg = |f: &dyn Fn(&Value) -> Option<u64>| {
         let v: Vec<u64> = shown.iter().filter_map(|r| f(r)).collect();
         if v.is_empty() { None } else { Some(v.iter().sum::<u64>() / v.len() as u64) }
     };
     let merged = shown.iter().filter(|r| r["pr"]["state"] == "MERGED").count();
     out.push_str(&format!(
-        "\n{n} runs, {passed} passed ({:.0}%), {merged} PRs merged. Average: {}, {} turns, peak context {}, {} permission denials.\n",
-        passed as f64 * 100.0 / n as f64,
+        "\n{n} runs, {}, {merged} PRs merged. Average: {}, {} turns, peak context {}, {} permission denials.\n",
+        pass_summary(&shown),
         secs(avg(&|r| r["duration_ms"].as_u64())),
         avg(&|r| r["summary"]["turns"].as_u64()).map_or("-".into(), |t| t.to_string()),
         k(avg(&|r| r["summary"]["peak_context"].as_u64())),
@@ -239,6 +267,20 @@ mod tests {
         assert_eq!(super::wiki_cell(&json!({"queries": 3, "pruned": null})), "3");
         assert_eq!(super::wiki_cell(&json!({"queries": 3})), "3");
         assert_eq!(super::wiki_cell(&json!(null)), "-");
+    }
+
+    #[test]
+    fn a_gate_stop_is_shown_apart() {
+        let pass = json!({"result": "pass"});
+        let fail = json!({"result": "fail"});
+        let two = json!({"result": "waiting_for_approval", "summary": {"adr": {"drafts": 2}}});
+        let three = json!({"result": "waiting_for_approval", "summary": {"adr": {"drafts": 3}}});
+        assert_eq!(super::result_cell(&two), "waiting_for_approval (2)");
+        assert_eq!(super::result_cell(&pass), "pass");
+        assert_eq!(super::result_cell(&fail), "fail");
+        assert_eq!(super::pass_summary(&[&pass, &fail]), "1 passed (50%)");
+        assert_eq!(super::pass_summary(&[&pass, &fail, &three]), "1 passed (50% of 2 not waiting), 1 waiting for approval (3 drafts)");
+        assert_eq!(super::pass_summary(&[&two, &three]), "0 passed, 2 waiting for approval (5 drafts)");
     }
 
     #[test]

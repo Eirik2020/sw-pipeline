@@ -172,7 +172,7 @@ Both use the same backend and the same web editor. The backend only answers requ
 
 - **architect** (skill `architect`) maps the parts of the repository the issue touches, the patterns they follow and the active decisions (ADRs) that bind them, and expands the architecture when the issue needs new structure. It runs the researcher and the concept work as Claude Code subagents (the `subagents` service grants the `Agent` tool), and does the synthesis itself. It is read-only, and can query the wiki and the ADR store (`issue2pr adr query`).
 - **wiki-architect** keeps the cited facts of its report in the wiki, as `wiki-research` does.
-- **adr-gate** (`issue2pr adr gate`) stops the run when the architect drafted any ADR: the report starts with `ADRs: N`, and with N above 0 the drafts are saved in the run folder and the run fails with every draft in full and its approve command, before anything is planned. Only the user accepts an ADR, with `issue2pr adr approve` in their terminal. With N = 0 the report goes on unchanged.
+- **adr-gate** (`issue2pr adr gate`) stops the run when the architect drafted any ADR: the report starts with `ADRs: N`, and with N above 0 the drafts are saved in the run folder and the run stops (exits 1, recorded as `waiting_for_approval`) with every draft in full and its approve command, before anything is planned. Only the user accepts an ADR, with `issue2pr adr approve` in their terminal. With N = 0 the report goes on unchanged.
 - **plan** gets the issue and the architecture, and the rest is as in `issue2pr.toml`.
 
 ## Wiki
@@ -277,7 +277,7 @@ Like `wiki`, the `adr` commands need no pipeline file, and use the same wiki fol
 
 An agent that cannot write files carries its drafts in its report: a line `ADRs: N`, and a section `## Draft ADRs` with each draft in full, headed `# ADR-draft-N: Title (YYYY-MM-DD)`, with the line `Status: proposed`, then `Tags`, `Paths`, an optional `Supersedes` and the four sections. A draft ends at the next draft, at another `# ` heading, or at a `## ` heading that is not one of the four.
 
-`issue2pr adr gate` is a step command that reads such a report on stdin. With `ADRs: 0`, or no `ADRs:` line, it writes the report to stdout unchanged. With drafts, it writes each to `<run>/adr/draft-<slug>.md` (`ISSUE2PR_RUN_DIR`), prints each in full to stderr with the command that approves it, adds it to the pending list `adr/pending.tsv`, and exits 1, so the run stops. `issue2pr adr pending` prints every draft that waits for approval, in full, with its approve command. Approving a draft takes it off the list, and deleting its draft file discards it. A wrong count, a draft with a bad shape or one over the size limit is an error, and nothing is written.
+`issue2pr adr gate` is a step command that reads such a report on stdin. With `ADRs: 0`, or no `ADRs:` line, it writes the report to stdout unchanged. With drafts, it writes each to `<run>/adr/draft-<slug>.md` (`ISSUE2PR_RUN_DIR`), prints each in full to stderr with the command that approves it, adds it to the pending list `adr/pending.tsv`, and exits 1, so the run stops. `issue2pr adr pending` prints every draft that waits for approval, in full, with its approve command. Approving a draft takes it off the list, and deleting its draft file discards it. A wrong count, a draft with a bad shape or one over the size limit is an error, and nothing is written. On a stop the gate also writes `<run>/gate-stop.json` (the block, the draft count and the draft folder), so the run is recorded as `waiting_for_approval`, not `fail`. A gate error is still `fail`, and so is a stop whose record cannot be written (with a warning).
 
 ### Approval
 
@@ -316,7 +316,7 @@ Every run records what happened in its artifact folder, so runs can be analysed 
 |---|---|
 | `run.log` | Every `issue2pr:` log line of the run. |
 | `events.jsonl` | One JSON object per event, written as it happens, so a stopped run keeps what it got to. Events: `block_start`, `block_end` (time, outputs with sizes and where each goes downstream), `step` (command, exit code, time), `agent_call`, `context`, `compaction`, `feedback`, `pass`. |
-| `run.json` | The summary: result, timing, inputs, model, settings, the sw-pipeline commit, the pipeline file's git hash, the target's remote and base commit, the wiki folder (`wiki`, null when off), per-agent totals, every block, and the outcome. |
+| `run.json` | The summary: result (`pass`, `fail` or `waiting_for_approval`), timing, inputs, model, settings, the sw-pipeline commit, the pipeline file's git hash, the target's remote and base commit, the wiki folder (`wiki`, null when off), per-agent totals, every block, and the outcome. |
 | `<call>.jsonl` | Every message of one agent call, from `claude --output-format stream-json`: each tool call and result, and each request's token usage. `<call>.json` is the final result message. |
 | `<call>.prompt.md`, `<call>.stdin.md`, `<call>.out.md` | What each agent call was asked, what it got on stdin, and its answer. Calls are named after the block, plus `-compactN` or `-feedbackN`. |
 | `<agent>.context.md` | Exactly what an agent saw: the appended skills, the prompt and the input, with token estimates. |
@@ -342,7 +342,7 @@ After the run, the outcome is measured in the result before the worktree is remo
 | `shown` | Entries those queries showed |
 | `blocks` | `queries` and `shown` for each block that queried |
 
-`summary.adr` says the same for the ADRs (see ADRs): `queries`, the number of ADR queries the run made; `ids`, the ADRs they showed; and `misses`, the ADRs logged as missed. It is null when the wiki is off or has no `adr/` folder.
+`summary.adr` says the same for the ADRs (see ADRs): `queries`, the number of ADR queries the run made; `ids`, the ADRs they showed; and `misses`, the ADRs logged as missed. On a stop at the ADR gate it also has `drafts`, the drafts this run wrote, and `drafts_dir`, their folder (an absolute path); without a store it holds only those two. Otherwise it is null when the wiki is off or has no `adr/` folder.
 
 Each run also appends one line to `<runs>/runs.jsonl`. Two commands read it:
 
@@ -353,7 +353,7 @@ Each run also appends one line to `<runs>/runs.jsonl`. Two commands read it:
 ./target/release/issue2pr harvest
 ```
 
-`report` prints a table of the last runs (`--last N`, `--json`): result, time, turns per agent, peak context, estimate-to-real ratio, permission denials, compactions and feedback rounds, wiki queries (`wiki q`; `-` when the wiki was off; `3 (-2)` is 3 queries and 2 entries pruned), diff, tests and the PR, with averages below. `harvest` asks `gh` for the current state of each run's PR and saves it as `pr.json` in the run folder: open, merged or closed, merge time, reviews, comments, commits and CI checks. Merged and closed PRs are skipped unless `--all` is given. `report` shows what `harvest` found.
+`report` prints a table of the last runs (`--last N`, `--json`): result, time, turns per agent, peak context, estimate-to-real ratio, permission denials, compactions and feedback rounds, wiki queries (`wiki q`; `-` when the wiki was off; `3 (-2)` is 3 queries and 2 entries pruned), diff, tests and the PR, with averages below. The result of a stop at the ADR gate with 2 drafts reads `waiting_for_approval (2)`; the line below the table counts waiting runs and their drafts apart, and leaves them out of the pass percentage. `harvest` asks `gh` for the current state of each run's PR and saves it as `pr.json` in the run folder: open, merged or closed, merge time, reviews, comments, commits and CI checks. Merged and closed PRs are skipped unless `--all` is given. `report` shows what `harvest` found.
 
 ### Analysis
 
