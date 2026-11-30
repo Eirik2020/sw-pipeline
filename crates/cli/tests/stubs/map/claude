@@ -1,0 +1,34 @@
+#!/bin/bash
+# A stub mapping agent. MAP_STUB picks its behaviour:
+#   ok        report every unit with one fact citing its first code line
+#   none      report every unit as holding nothing
+#   overflow  report the first unit, then fill the context and hang
+#   silent    fill the context at once and hang, reporting nothing
+#   broken    exit 1 before any request
+[ -n "$MAP_STUB_ENV" ] && echo "DISABLE_AUTO_COMPACT=$DISABLE_AUTO_COMPACT ISSUE2PR_WIKI=${ISSUE2PR_WIKI-unset} cwd=$(pwd)" >> "$MAP_STUB_ENV"
+input=$(cat)
+[ -n "$MAP_STUB_LOG" ] && printf '%s\n' "$input" | grep '^## UNIT ' | sed 's/^## UNIT //' | tr '\n' ' ' >> "$MAP_STUB_LOG" && echo >> "$MAP_STUB_LOG"
+[ "$MAP_STUB" = broken ] && exit 1
+echo '{"type":"system","subtype":"init","session_id":"stub"}'
+reports=$(printf '%s\n' "$input" | awk -v mode="$MAP_STUB" '
+  /^## UNIT / { id = substr($0, 9); want = 1; next }
+  want == 1 && /^[a-z]+ `/ { split($0, p, "`"); path = p[2]; next }
+  want == 1 && /^ *[0-9]+\t/ {
+    n = $1; code = $0; sub(/^ *[0-9]+\t/, "", code); gsub(/^ +| +$/, "", code)
+    if (length(code) < 4) next
+    if (mode == "none") printf "UNIT %s\\nnone: nothing here\n", id
+    else printf "UNIT %s\\n- `%s:%s`: holds this line\\n    `%s`\n", id, path, n, code
+    want = 0
+  }')
+k=0
+msg() { printf '{"type":"assistant","message":{"id":"m%s","usage":{"input_tokens":1,"cache_read_input_tokens":%s,"output_tokens":1},"content":[{"type":"text","text":"%s"}]}}\n' "$1" "$2" "$3"; }
+if [ "$MAP_STUB" = silent ]; then
+  msg 0 999999 "thinking"; sleep 30; exit 0
+fi
+while IFS= read -r r; do
+  [ -z "$r" ] && continue
+  k=$((k+1))
+  msg "$k" 2000 "$r"
+  if [ "$MAP_STUB" = overflow ]; then msg big 999999 "still going"; sleep 30; exit 0; fi
+done <<< "$reports"
+printf '{"type":"result","is_error":false,"num_turns":%s,"session_id":"stub-%s","result":"done"}\n' "$k" "$RANDOM"

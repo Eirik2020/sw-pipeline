@@ -30,6 +30,9 @@ const USAGE: &str = "usage:
                                                drop weak (one-word) fragments, merge duplicates
   issue2pr wiki query [TERM...] [--path PREFIX]... [--limit N]
                                                show the valid wiki entries that match, or an index
+  issue2pr map run [--repo DIR] [--since COMMIT] [--blank-comments] [--max-jobs N] [--plan]
+                                               map the units of units.tsv into the wiki, one fresh
+                                               agent per budgeted job, stopped before it would compact
   issue2pr adr gate                            pass a report on stdin on; with ADR drafts, save
                                                them and stop (exit 1)
   issue2pr adr approve <draft-file> [--note TEXT]
@@ -523,6 +526,72 @@ fn adr_cmd(args: &[String]) {
     }
 }
 
+/// `map run`: maps the units of the repository's `units.tsv` into its wiki (see `maprun`).
+fn map_run_cmd(args: &[String]) {
+    let mut repo = env::current_dir().unwrap_or_else(|e| die(&format!("current folder: {e}")));
+    let (mut since, mut blank, mut plan, mut max_jobs) = (None, false, false, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |name: &str| it.next().cloned().unwrap_or_else(|| die(&format!("{name} needs a value\n{USAGE}")));
+        match a.as_str() {
+            "--repo" => repo = PathBuf::from(value("--repo")),
+            "--since" => since = Some(value("--since")),
+            "--max-jobs" => max_jobs = Some(value("--max-jobs").parse().unwrap_or_else(|_| die("--max-jobs needs a number"))),
+            "--blank-comments" => blank = true,
+            "--plan" => plan = true,
+            other => die(&format!("unknown argument {other}\n{USAGE}")),
+        }
+    }
+    let repo = fs::canonicalize(&repo).unwrap_or_else(|e| die(&format!("repo dir {}: {e}", repo.display())));
+    let top = git(&repo, &["rev-parse", "--show-toplevel"]).map_or(repo.clone(), PathBuf::from);
+    let name = folder_name(&fs::canonicalize(&top).unwrap_or(top));
+    let factory = Factory::locate(&repo_root());
+    let setting = env::var_os("ISSUE2PR_WIKI");
+    let wiki = wiki::folder(setting.as_deref(), factory.as_ref().map(|f| f.root.as_path()), &name)
+        .unwrap_or_else(|| die("the wiki is off (ISSUE2PR_WIKI is off or empty, or unset with no factory): map run has nowhere to write"));
+    let wiki = std::path::absolute(&wiki).unwrap_or(wiki);
+    let window: usize = env_or("ISSUE2PR_WINDOW", 1_000_000);
+    let ratio: f64 = env_or("ISSUE2PR_RATIO", 0.4);
+    let start_limit = (window as f64 * ratio) as usize;
+    let tools: Vec<String> = pipeline::maprun::TOOLS.iter().map(|t| t.to_string()).collect();
+    let overhead = match env::var("ISSUE2PR_OVERHEAD") {
+        Ok(_) => env_or("ISSUE2PR_OVERHEAD", 0),
+        Err(_) => Overhead::learn(&out_root()).for_tools(&tools).0,
+    };
+    let stop: usize = env_or("ISSUE2PR_MAP_STOP", (window as f64 * 0.85) as usize);
+    let model = env::var("ISSUE2PR_MAP_MODEL").or_else(|_| env::var("ISSUE2PR_MODEL")).unwrap_or_else(|_| "sonnet".into());
+    let skills = env::var("ISSUE2PR_SKILLS").map(PathBuf::from).unwrap_or_else(|_| repo_root().join("skills"));
+    let root = out_root();
+    let stamp = now_ms();
+    let out = root.join(format!("{name}-map-{stamp}"));
+    fs::create_dir_all(&out).unwrap_or_else(|e| die(&format!("out dir {}: {e}", out.display())));
+    telemetry::log_to(&out.join("run.log")).unwrap_or_else(|e| die(&e));
+    telemetry::log(&format!("map run on {} with {model}, wiki {}, run folder {}", repo.display(), wiki.display(), out.display()));
+    let opts = pipeline::maprun::Opts {
+        repo,
+        wiki,
+        out,
+        model,
+        skill: skills.join("mapper").join("SKILL.md"),
+        start_limit,
+        overhead,
+        stop,
+        agent_timeout: std::time::Duration::from_secs(env_or("ISSUE2PR_AGENT_TIMEOUT", 1800)),
+        attempts: env_or("ISSUE2PR_MAP_ATTEMPTS", 3),
+        max_jobs,
+        since,
+        blank_comments: blank,
+        plan_only: plan,
+    };
+    match pipeline::maprun::run(&opts) {
+        Ok(s) => {
+            let states: Vec<String> = s.states.iter().map(|(k, n)| format!("{n} {k}")).collect();
+            telemetry::log(&format!("map run: {} jobs ({} stopped at the limit); units: {}", s.jobs, s.stopped, states.join(", ")));
+        }
+        Err(e) => die(&e),
+    }
+}
+
 /// The repository name that picks the `[repos.NAME]` settings: of the `--repo` folder for
 /// `run`, of the current folder's repository for `wiki` and `adr`.
 fn settings_repo_name(args: &[String]) -> Option<String> {
@@ -534,7 +603,13 @@ fn settings_repo_name(args: &[String]) -> Option<String> {
     if let Some(i) = args.iter().position(|a| a == "--pipeline") {
         args.drain(i..args.len().min(i + 2));
     }
-    matches!(args.first().map(String::as_str), Some("wiki" | "adr")).then(current_repo_name)
+    if args.first().map(String::as_str) == Some("map") {
+        if let Some(i) = args.iter().position(|a| a == "--repo") {
+            let dir = fs::canonicalize(args.get(i + 1)?).ok()?;
+            return Some(folder_name(&dir));
+        }
+    }
+    matches!(args.first().map(String::as_str), Some("wiki" | "adr" | "map")).then(current_repo_name)
 }
 
 fn main() {
@@ -558,6 +633,7 @@ fn main() {
     }
     // The wiki and the ADRs need the settings but no pipeline.
     match args.first().map(String::as_str) {
+        Some("map") if args.get(1).map(String::as_str) == Some("run") => return map_run_cmd(&args[2..]),
         Some("wiki") => return wiki_cmd(&args[1..]),
         Some("adr") => return adr_cmd(&args[1..]),
         _ => {}
