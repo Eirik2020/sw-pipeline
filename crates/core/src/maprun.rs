@@ -657,12 +657,47 @@ fn blank(text: &str, style: Style) -> String {
             }
             Style::Hash => t.starts_with('#') && !(i == 0 && t.starts_with("#!")),
         };
-        if !comment {
+        if !comment && !in_block {
+            out.push_str(without_trailing_comment(body, style));
+        } else if !comment {
             out.push_str(body);
         }
         out.push_str(end);
     }
     out
+}
+
+/// `line` without a comment that follows code on it (`code // note`, `code # note`). The marker
+/// must follow whitespace and stand outside string quotes (`"` and `` ` `` for `//`, `"` and
+/// `'` for `#`), so `"http://x"` and `"#fff"` stay.
+fn without_trailing_comment(line: &str, style: Style) -> &str {
+    let (marker, quotes): (&str, &[char]) = match style {
+        Style::Slash => ("//", &['"', '`']),
+        Style::Hash => ("#", &['"', '\'']),
+    };
+    let mut open: Option<char> = None;
+    let mut escaped = false;
+    for (at, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match open {
+            Some(q) => {
+                if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    open = None;
+                }
+            }
+            None if quotes.contains(&c) => open = Some(c),
+            None if line[at..].starts_with(marker) && line[..at].ends_with([' ', '\t']) && !line[..at].trim().is_empty() => {
+                return line[..at].trim_end();
+            }
+            None => {}
+        }
+    }
+    line
 }
 
 /// The settings of a mapping run.
@@ -673,6 +708,8 @@ pub struct Opts {
     pub wiki: PathBuf,
     /// This run's folder (exists).
     pub out: PathBuf,
+    /// The runs folder, whose earlier map runs calibrate the estimate.
+    pub runs: PathBuf,
     pub model: String,
     /// The mapper skill file.
     pub skill: PathBuf,
@@ -680,6 +717,12 @@ pub struct Opts {
     /// budget is what is left after them, the repository's memory files, the role and skill.
     pub start_limit: usize,
     pub overhead: usize,
+    /// The most input (estimated tokens, calibrated) one job gets, so the work is divided even
+    /// when the window would hold much more (`ISSUE2PR_MAP_BUDGET`).
+    pub job_budget: usize,
+    /// Measured tokens per estimated token of a job's input. None: learn it from earlier map
+    /// runs next to `out`, else use `DEFAULT_FACTOR`.
+    pub factor: Option<f64>,
     /// The context at which an agent is stopped.
     pub stop: usize,
     pub agent_timeout: Duration,
@@ -688,8 +731,9 @@ pub struct Opts {
     pub max_jobs: Option<usize>,
     /// Queue again the units whose files changed since this commit.
     pub since: Option<String>,
+    /// Blank whole-line comments in the workspace (the default; `--keep-comments` turns it off).
     pub blank_comments: bool,
-    /// Print the jobs, run none.
+    /// Print the jobs, run none, and write nothing: no ledger changes, no records.
     pub plan_only: bool,
 }
 
@@ -724,6 +768,43 @@ pub struct Summary {
     pub states: Vec<(&'static str, usize)>,
 }
 
+/// Measured tokens per estimated (chars / 4) token of a job's input, when nothing was measured
+/// yet. Line-numbered code tokenizes denser than prose: the first trial measured 1.75.
+pub const DEFAULT_FACTOR: f64 = 1.7;
+/// The newest this many measured jobs calibrate the estimate.
+const FACTOR_JOBS: usize = 30;
+
+/// The factor learned from the `map_job` events of earlier map runs under `root`: the median of
+/// (measured first context − fixed part) / estimated input, over jobs with at least 1,000
+/// tokens of input. `fixed` stands in for runs that did not record their fixed part. None when
+/// nothing was measured.
+pub fn learn_factor(root: &Path, fixed: usize) -> Option<(f64, usize)> {
+    let mut jobs: Vec<(u64, f64)> = Vec::new();
+    for dir in fs::read_dir(root).into_iter().flatten().flatten() {
+        if !dir.file_name().to_string_lossy().contains("-map-") {
+            continue;
+        }
+        for line in fs::read_to_string(dir.path().join("events.jsonl")).unwrap_or_default().lines() {
+            let Ok(ev) = serde_json::from_str::<Value>(line) else { continue };
+            if ev["event"] != "map_job" {
+                continue;
+            }
+            let (Some(input), Some(first)) = (ev["input_est"].as_u64(), ev["first_context"].as_u64()) else { continue };
+            let fixed = ev["fixed_est"].as_u64().unwrap_or(fixed as u64);
+            if input >= 1000 && first > fixed {
+                jobs.push((ev["t"].as_u64().unwrap_or(0), (first - fixed) as f64 / input as f64));
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return None;
+    }
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.0));
+    let mut f: Vec<f64> = jobs.into_iter().take(FACTOR_JOBS).map(|j| j.1).collect();
+    f.sort_by(|a, b| a.total_cmp(b));
+    Some((f[f.len() / 2], f.len()))
+}
+
 /// Maps the queued units of the repository, one job at a time.
 pub fn run(o: &Opts) -> Result<Summary, String> {
     let top = PathBuf::from(git(&o.repo, &["rev-parse", "--show-toplevel"]).map_err(|e| format!("map run needs a git repository: {e}"))?);
@@ -737,7 +818,8 @@ pub fn run(o: &Opts) -> Result<Summary, String> {
         let n = ledger.requeue_paths(&units, &changed);
         log(&format!("{} files changed since {since}: {n} units queued again", changed.len()));
     }
-    ledger.save(&ledger_path)?;
+    let save = |l: &Ledger| if o.plan_only { Ok(()) } else { l.save(&ledger_path) };
+    save(&ledger)?;
     let run_id = o.out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let ws_path = o.out.join("workspace");
     git(&top, &["worktree", "add", "--detach", "--quiet", &ws_path.to_string_lossy(), "HEAD"])?;
@@ -753,16 +835,31 @@ pub fn run(o: &Opts) -> Result<Summary, String> {
     let skill = fs::read_to_string(&o.skill).map_err(|e| format!("mapper skill {}: {e}", o.skill.display()))?;
     let memory = crate::overhead::memory_tokens(&ws.path);
     let job_section = est_tokens(&skill) + est_tokens(ROLE);
-    let budget = o
+    let fixed = o.overhead + memory + job_section;
+    let room = o
         .start_limit
-        .checked_sub(o.overhead + memory + job_section)
+        .checked_sub(fixed)
         .filter(|&b| b > 0)
         .ok_or_else(|| format!("ERROR: overhead ~{} + memory ~{memory} + role and skill ~{job_section} fill the start limit {}", o.overhead, o.start_limit))?;
-    log(&format!("input budget {budget} tokens per job, agents stopped at {} tokens of context", o.stop));
+    let budget = room.min(o.job_budget);
+    let (factor, source) = match o.factor {
+        Some(f) => (f, "set".to_string()),
+        None => match learn_factor(&o.runs, fixed) {
+            Some((f, n)) => (f, format!("median of {n} measured jobs")),
+            None => (DEFAULT_FACTOR, "default, nothing measured yet".into()),
+        },
+    };
+    // Packing counts chars / 4; the budget is in real tokens.
+    let raw_budget = ((budget as f64 / factor) as usize).max(1);
+    log(&format!(
+        "input budget {budget} tokens per job (job budget {}, room in the start limit {room}); estimate × {factor:.2} ({source}); fixed part ~{fixed}; agents stopped at {} tokens of context",
+        o.job_budget, o.stop
+    ));
     if o.stop <= o.start_limit {
         log(&format!("WARNING: the stop limit {} is not above the start limit {}: agents have no room to work", o.stop, o.start_limit));
     }
-    let tel = Telemetry::new(&o.out)?;
+    let tel = if o.plan_only { Telemetry::default() } else { Telemetry::new(&o.out)? };
+    let est = Est { fixed, factor };
     let mut code: HashMap<String, Option<String>> = HashMap::new();
     let mut sum = Summary::default();
     loop {
@@ -788,21 +885,22 @@ pub fn run(o: &Opts) -> Result<Summary, String> {
             }
         }
         let facts_of = |id: &str| by_id.get(id).map(|u| facts(&entries, u)).unwrap_or_default();
-        let packing = pack(queued, budget, &facts_of);
+        let packing = pack(queued, raw_budget, &facts_of);
         for (u, need) in &packing.oversize {
-            let parts = split(u, need.div_ceil(budget * 9 / 10) + 1);
+            let parts = split(u, need.div_ceil(raw_budget * 9 / 10) + 1);
+            let need = (*need as f64 * factor) as usize;
             split_into(&mut ledger, u, parts, &format!("needs ~{need} tokens, budget {budget}"));
             changed = true;
         }
         if changed {
-            ledger.save(&ledger_path)?;
+            save(&ledger)?;
         }
         if !packing.oversize.is_empty() {
             continue;
         }
         if o.plan_only {
             for (k, job) in packing.jobs.iter().enumerate() {
-                println!("job {}: {} units, ~{} tokens of input", k + 1, job.units.len(), job.tokens);
+                println!("job {}: {} units, ~{} tokens of input", k + 1, job.units.len(), (job.tokens as f64 * factor) as usize);
                 for p in &job.units {
                     println!("  {}", p.unit.id);
                 }
@@ -815,19 +913,39 @@ pub fn run(o: &Opts) -> Result<Summary, String> {
             break;
         }
         let name = format!("job-{:04}", ledger.next_job());
-        let stopped = run_job(o, &ws.path, &name, &run_id, &job, &mut ledger, &ledger_path, &tel)?;
+        let stopped = run_job(o, &ws.path, &name, &run_id, &job, &mut ledger, &ledger_path, &tel, &est)?;
         sum.jobs += 1;
         sum.stopped += stopped as usize;
     }
-    ledger.save(&ledger_path)?;
+    save(&ledger)?;
     sum.states = ledger.counts();
     drop(ws);
+    if o.plan_only {
+        return Ok(sum);
+    }
     if let Some(config) = crate::claude_files::config_dir() {
         if let Err(e) = crate::claude_files::collect(&o.out, &config) {
             log(&format!("could not move Claude Code's files into the run folder: {e}"));
         }
     }
     Ok(sum)
+}
+
+/// The context estimate at an agent's start: the fixed part (Claude's overhead, memory files,
+/// role and skill) plus the job's input (chars / 4) times the calibrated factor.
+struct Est {
+    fixed: usize,
+    factor: f64,
+}
+
+impl Est {
+    fn input(&self, raw: usize) -> usize {
+        (raw as f64 * self.factor) as usize
+    }
+
+    fn start(&self, raw: usize) -> usize {
+        self.fixed + self.input(raw)
+    }
 }
 
 /// Replaces `u` by `parts` in the ledger, or fails it when it cannot be split.
@@ -849,7 +967,7 @@ fn split_into(ledger: &mut Ledger, u: &Unit, parts: Vec<Unit>, why: &str) {
 
 /// Runs one job's agent and keeps what it reports. Returns whether the agent was stopped.
 #[allow(clippy::too_many_arguments)]
-fn run_job(o: &Opts, ws: &Path, name: &str, run_id: &str, job: &Job, ledger: &mut Ledger, ledger_path: &Path, tel: &Telemetry) -> Result<bool, String> {
+fn run_job(o: &Opts, ws: &Path, name: &str, run_id: &str, job: &Job, ledger: &mut Ledger, ledger_path: &Path, tel: &Telemetry, est: &Est) -> Result<bool, String> {
     let ids: Vec<String> = job.units.iter().map(|p| p.unit.id.clone()).collect();
     for id in &ids {
         if let Some(r) = ledger.get_mut(id) {
@@ -863,7 +981,9 @@ fn run_job(o: &Opts, ws: &Path, name: &str, run_id: &str, job: &Job, ledger: &mu
     ledger.save(ledger_path)?;
     let input = job.input();
     fs::write(o.out.join(format!("{name}.stdin.md")), &input).ok();
-    log(&format!("[{name}] {} units, input ~{} tokens: {}", ids.len(), est_tokens(&input), ids.join(", ")));
+    let input_est = est_tokens(&input);
+    let start_est = est.start(input_est);
+    log(&format!("[{name}] {} units, input ~{} tokens, context at start ~{start_est}: {}", ids.len(), est.input(input_est), ids.join(", ")));
     let mut cmd = Command::new("claude");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("ISSUE2PR_") {
@@ -985,6 +1105,12 @@ fn run_job(o: &Opts, ws: &Path, name: &str, run_id: &str, job: &Job, ledger: &mu
     }
     ledger.save(ledger_path)?;
     let peak = watch.contexts.iter().max().copied();
+    if let Some(first) = watch.contexts.first() {
+        log(&format!(
+            "[{name}] context at start: estimated {start_est}, measured {first} ({:.2}×)",
+            *first as f64 / start_est.max(1) as f64
+        ));
+    }
     log(&format!(
         "[{name}] {}: {reported} of {} units reported, {entries} entries, peak context {}{}",
         if stopped { "stopped" } else if failed_call.is_some() { "failed" } else { "done" },
@@ -995,7 +1121,10 @@ fn run_job(o: &Opts, ws: &Path, name: &str, run_id: &str, job: &Job, ledger: &mu
     tel.emit("", "map_job", json!({
         "job": name,
         "units": ids,
-        "input_est": est_tokens(&input),
+        "input_est": input_est,
+        "fixed_est": est.fixed,
+        "factor": est.factor,
+        "start_est": start_est,
         "first_context": watch.contexts.first(),
         "peak_context": peak,
         "requests": watch.contexts.len(),
@@ -1100,9 +1229,34 @@ mod tests {
 
     #[test]
     fn comments_are_blanked_in_place() {
-        let src = "// head\nfn a() {} // tail stays\n/* one\n two */\nlet x = 1;\n/** doc */\n";
-        assert_eq!(blank(src, Style::Slash), "\nfn a() {} // tail stays\n\n\nlet x = 1;\n\n");
-        assert_eq!(blank("#!/bin/sh\n# c\necho # not\n", Style::Hash), "#!/bin/sh\n\necho # not\n");
+        let src = "// head\nfn a() {} // tail goes\n/* one\n two */\nlet x = 1;\n/** doc */\n";
+        assert_eq!(blank(src, Style::Slash), "\nfn a() {}\n\n\nlet x = 1;\n\n");
+        assert_eq!(blank("let u = \"http://x\"; // why\nlet s = \"a // b\";\n", Style::Slash), "let u = \"http://x\";\nlet s = \"a // b\";\n");
+        assert_eq!(blank("c = \"#fff\"  # colour\nx = 'a # b'\n", Style::Hash), "c = \"#fff\"\nx = 'a # b'\n");
+        assert_eq!(blank("#!/bin/sh\n# c\necho # not\n", Style::Hash), "#!/bin/sh\n\necho\n");
+    }
+
+    #[test]
+    fn the_factor_is_the_median_of_measured_jobs() {
+        let root = std::env::temp_dir().join(format!("maprun-factor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(learn_factor(&root, 1000), None);
+        let run = root.join("repo-map-1");
+        fs::create_dir_all(&run).unwrap();
+        let ev = |t: u64, input: u64, first: u64, fixed: Option<u64>| {
+            let mut v = json!({"t": t, "event": "map_job", "input_est": input, "first_context": first});
+            if let Some(f) = fixed {
+                v["fixed_est"] = f.into();
+            }
+            v.to_string()
+        };
+        let lines = [ev(1, 10_000, 21_000, Some(1000)), ev(2, 10_000, 16_000, None), ev(3, 10_000, 19_000, Some(1000)), ev(4, 10, 9_999, Some(0))];
+        fs::write(run.join("events.jsonl"), lines.join("\n")).unwrap();
+        fs::create_dir_all(root.join("repo-pipeline-2")).unwrap();
+        fs::write(root.join("repo-pipeline-2/events.jsonl"), ev(5, 10_000, 90_000, Some(0))).unwrap();
+        // 2.0, 1.5 (fixed 1000 assumed) and 1.8; the tiny job and the non-map run do not count.
+        assert_eq!(learn_factor(&root, 1000), Some((1.8, 3)));
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
