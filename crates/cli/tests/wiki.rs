@@ -221,7 +221,7 @@ fn judge_stub(dir: &Path) -> String {
     let path = dir.join("claude");
     std::fs::write(
         &path,
-        "#!/bin/bash\ncase \"$2\" in *exists*) r='SUPPORTED\\nshown' ;; *) r='UNSUPPORTED\\nnot shown' ;; esac\nprintf '{\"type\":\"result\",\"is_error\":false,\"result\":\"%s\"}\\n' \"$r\"\n",
+        "#!/bin/bash\ncase \"$2\" in *exists*) r='shown\\nSUPPORTED' ;; *) r='not shown\\nUNSUPPORTED' ;; esac\nprintf '{\"type\":\"result\",\"is_error\":false,\"result\":\"%s\"}\\n' \"$r\"\n",
     )
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -243,10 +243,10 @@ fn check_keeps_the_verdicts_and_query_hides_the_unsupported() {
     let mut check = wiki_command(&repo, &["check", "--jobs", "2"], Some(&wiki));
     check.env("PATH", &path);
     let out = stdout_of(check);
-    assert!(out.contains("unsupported a.rs:2: b returns a number (not shown)"), "{out}");
-    assert!(out.ends_with("checked 2 claims with haiku: 1 supported, 1 unsupported, 0 failed; 0 unchecked left\n"), "{out}");
+    assert!(out.contains("unsupported a.rs:2-2: b returns a number (not shown)"), "{out}");
+    assert!(out.ends_with("checked 2 claims with haiku: 1 supported, 1 unsupported, 0 failed; 0 unchecked left, 0 stale entries skipped\n"), "{out}");
     let tsv = std::fs::read_to_string(wiki.join("entries.tsv")).unwrap();
-    assert!(tsv.lines().next().unwrap().ends_with("\tverdict"), "{tsv}");
+    assert!(tsv.lines().next().unwrap().ends_with("\tverdict\toffset"), "{tsv}");
     let query = stdout_of(wiki_command(&repo, &["query", "a.rs"], Some(&wiki)));
     assert_eq!(query, "## a.rs\nL1: a exists\n  `fn a()`\n1 entry hidden whose code does not support its claim.\n");
     // Nothing is left to check.

@@ -5,7 +5,7 @@
 //! `entries.tsv` in the wiki folder. A fact stays valid while all of its pieces are still in
 //! the cited file, wherever they moved to and however the whitespace changed. A match proves
 //! the code is there, not that the claim is true: `wiki check` (see `claims`) asks a small model
-//! whether the snippet supports the claim, and keeps its verdict on the entry.
+//! whether the cited lines support the claim, and keeps its verdict on the entry.
 
 use crate::{process, telemetry};
 use serde_json::json;
@@ -18,7 +18,9 @@ use std::time::Duration;
 
 const FILE: &str = "entries.tsv";
 const QUERIES: &str = "queries.jsonl";
-const HEADER: &str = "path\tline\tlines\tsnippet\tclaim\tcommit\tblock\trun\tadded\tverdict";
+const HEADER: &str = "path\tline\tlines\tsnippet\tclaim\tcommit\tblock\trun\tadded\tverdict\toffset";
+/// The header of a file without the `offset` column, which is still read.
+const VERDICT_HEADER: &str = "path\tline\tlines\tsnippet\tclaim\tcommit\tblock\trun\tadded\tverdict";
 /// The header of a file without the `verdict` column, which is still read.
 const UNCHECKED_HEADER: &str = "path\tline\tlines\tsnippet\tclaim\tcommit\tblock\trun\tadded";
 /// The header of a file without the `lines` and `verdict` columns, which is still read.
@@ -61,9 +63,67 @@ pub struct Entry {
     pub run: String,
     /// When it was added, in milliseconds since the Unix epoch.
     pub added: u64,
-    /// What the claim check said: `supported`, `unsupported`, or empty when not checked yet.
-    /// It is cleared when the claim or the snippet changes.
+    /// What the claim check said, as `<supported|unsupported> v<checker> <hash of the code>`
+    /// (see `verdict`), or empty when not checked yet. It is cleared when the claim or the snippet
+    /// changes, and counts only while the checker and the cited code are the same.
     pub verdict: String,
+    /// How many lines the cited range starts above `line`, so that the range moves with its code.
+    pub offset: usize,
+}
+
+impl Entry {
+    /// The first line of the cited range, when its longest fragment is at `line` now.
+    pub fn start(&self, line: usize) -> usize {
+        line.saturating_sub(self.offset).max(1)
+    }
+}
+
+/// The version of the claim check. A verdict of another version counts as unchecked.
+/// 1 judged the fragments alone; 2 judges the whole cited range.
+pub const CHECKER: u32 = 2;
+
+/// The stored verdict `word` (SUPPORTED or UNSUPPORTED) of this checker on `code`.
+pub fn verdict(word: &str, code: &str) -> String {
+    format!("{word} v{CHECKER} {:016x}", hash(code))
+}
+
+/// The verdict of the entry, when this checker made it on this `code` (the entry's cited lines
+/// now); None when it is unchecked, from another checker, or on other code.
+pub fn current_verdict<'a>(entry: &'a Entry, code: &str) -> Option<&'a str> {
+    let mut parts = entry.verdict.split(' ');
+    let (word, version, sum) = (parts.next()?, parts.next()?, parts.next()?);
+    let current = parts.next().is_none()
+        && matches!(word, SUPPORTED | UNSUPPORTED)
+        && version == format!("v{CHECKER}")
+        && sum == format!("{:016x}", hash(code));
+    current.then_some(word)
+}
+
+/// Whether the entry is valid under `repo` and the claim check found its claim unsupported.
+pub fn is_unsupported(repo: &Path, entry: &Entry) -> bool {
+    cited(repo, entry).is_some_and(|c| current_verdict(entry, &c.code) == Some(UNSUPPORTED))
+}
+
+/// FNV-1a of the code with its whitespace collapsed, so a reformat keeps the verdict.
+fn hash(code: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in collapse(code).bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// The cited range of a valid entry, where it is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CitedCode {
+    /// Where the longest fragment is.
+    pub line: usize,
+    /// The first and last line of the range, within the file.
+    pub start: usize,
+    pub end: usize,
+    /// The lines of the range.
+    pub code: String,
 }
 
 /// The verdict of a claim whose snippet supports it.
@@ -128,6 +188,7 @@ pub fn read(wiki: &Path) -> Result<Vec<Entry>, String> {
     let mut lines = text.strip_suffix('\n').unwrap_or(&text).split('\n');
     let layout = match lines.next() {
         Some(HEADER) => Layout::Current,
+        Some(VERDICT_HEADER) => Layout::Verdict,
         Some(UNCHECKED_HEADER) => Layout::Unchecked,
         Some(OLD_HEADER) => Layout::Old,
         _ => return Err(format!("{}:1: the header is not `{}`", file.display(), HEADER.replace('\t', " "))),
@@ -181,6 +242,8 @@ pub fn summary(wiki: &Path, run: &str, entries_at_start: Option<usize>, pruned: 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
     Current,
+    /// No `offset`.
+    Verdict,
     /// No `verdict`.
     Unchecked,
     /// No `lines` and no `verdict`.
@@ -191,7 +254,8 @@ enum Layout {
 fn parse_row(line: &str, layout: Layout) -> Result<Entry, String> {
     let mut fields: Vec<&str> = line.split('\t').collect();
     let expected = match layout {
-        Layout::Current => 10,
+        Layout::Current => 11,
+        Layout::Verdict => 10,
         Layout::Unchecked => 9,
         Layout::Old => 8,
     };
@@ -203,10 +267,13 @@ fn parse_row(line: &str, layout: Layout) -> Result<Entry, String> {
     if layout == Layout::Old {
         fields.insert(2, "1");
     }
-    if layout != Layout::Current {
+    if matches!(layout, Layout::Unchecked | Layout::Old) {
         fields.push("");
     }
-    let [path, number, length, snippet, claim, commit, block, run, added, verdict] = fields[..] else {
+    if layout != Layout::Current {
+        fields.push("0");
+    }
+    let [path, number, length, snippet, claim, commit, block, run, added, verdict, offset] = fields[..] else {
         return Err(wrong());
     };
     Ok(Entry {
@@ -224,6 +291,7 @@ fn parse_row(line: &str, layout: Layout) -> Result<Entry, String> {
         run: unescape(run)?,
         added: added.parse().map_err(|_| format!("added `{added}` is not a number"))?,
         verdict: unescape(verdict)?,
+        offset: offset.parse().map_err(|_| format!("offset `{offset}` is not a number"))?,
     })
 }
 
@@ -242,6 +310,7 @@ pub(crate) fn write(wiki: &Path, entries: &[Entry]) -> Result<(), String> {
             escape(&e.run),
             e.added.to_string(),
             escape(&e.verdict),
+            e.offset.to_string(),
         ];
         text.push_str(&fields.join("\t"));
         text.push('\n');
@@ -459,15 +528,41 @@ fn occurrences<'a>(text: &'a str, fragment: &'a str, whole: bool) -> impl Iterat
 /// not count, and the fragments may be anywhere in the file, in any order. When all of them are
 /// weak (single words), each must be there as a whole word.
 pub fn check(repo: &Path, entry: &Entry) -> Status {
+    match source(repo, entry) {
+        Some(source) => locate(&source, entry),
+        None => Status::Stale,
+    }
+}
+
+/// The cited range of an entry, from the files on disk under `repo`: it starts `offset` lines
+/// above where the longest fragment is now and is `lines` long, cut at the end of the file.
+/// None when the entry is stale.
+pub fn cited(repo: &Path, entry: &Entry) -> Option<CitedCode> {
+    let source = source(repo, entry)?;
+    let Status::Valid { line } = locate(&source, entry) else { return None };
+    let all: Vec<&str> = source.strip_suffix('\n').unwrap_or(&source).split('\n').collect();
+    let start = entry.start(line);
+    let end = (start + entry.lines.max(1) - 1).min(all.len()).max(start);
+    let code = all[start - 1..end].join("\n");
+    Some(CitedCode { line, start, end, code })
+}
+
+/// The cited file, when its path stays inside `repo` and it can be read.
+fn source(repo: &Path, entry: &Entry) -> Option<String> {
     let path = Path::new(&entry.path);
     if !path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
-        return Status::Stale;
+        return None;
     }
-    let Ok(bytes) = std::fs::read(repo.join(path)) else { return Status::Stale };
+    let bytes = std::fs::read(repo.join(path)).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// `check` on the text of the cited file.
+fn locate(source: &str, entry: &Entry) -> Status {
     // The file with its whitespace collapsed, and where each word starts in it, with its line.
     let mut text = String::new();
     let mut words: Vec<(usize, usize)> = Vec::new();
-    for (n, line) in String::from_utf8_lossy(&bytes).split('\n').enumerate() {
+    for (n, line) in source.split('\n').enumerate() {
         for word in line.split_whitespace() {
             if !text.is_empty() {
                 text.push(' ');
@@ -506,6 +601,11 @@ fn git_line(dir: &Path, args: &[&str]) -> Result<String, String> {
         return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&o.stdout).trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// The root of the repository `dir` is in.
+pub fn root(dir: &Path) -> Result<PathBuf, String> {
+    Ok(PathBuf::from(git_line(dir, &["rev-parse", "--show-toplevel"])?))
 }
 
 /// The root of the repository `dir` is in, and its HEAD commit.
@@ -558,11 +658,16 @@ pub fn add(wiki: &Path, repo: &Path, report: &str, block: &str, run: &str) -> Re
             run: run.into(),
             added: telemetry::now_ms(),
             verdict: String::new(),
+            offset: 0,
         };
         let Status::Valid { line } = check(&root, &entry) else {
             done.rejected += 1;
             continue;
         };
+        // The range keeps its place around the fragment, when the fragment is in it.
+        if (c.line..c.line + c.lines).contains(&line) {
+            entry.offset = line - c.line;
+        }
         entry.line = line;
         valid.push(entry);
     }
@@ -688,16 +793,14 @@ pub fn query(wiki: &Path, repo: &Path, q: &Query, run: Option<&str>, block: Opti
         lines.push("The wiki is empty.".to_string());
     } else {
         let root = PathBuf::from(git_line(repo, &["rev-parse", "--show-toplevel"])?);
-        let mut valid: Vec<(usize, &Entry)> = entries
-            .iter()
-            .filter_map(|e| match check(&root, e) {
-                Status::Valid { line } => Some((line, e)),
-                Status::Stale => None,
-            })
+        let cited: Vec<(CitedCode, &Entry)> = entries.iter().filter_map(|e| cited(&root, e).map(|c| (c, e))).collect();
+        stale = entries.len() - cited.len();
+        let before = cited.len();
+        let mut valid: Vec<(usize, &Entry)> = cited
+            .into_iter()
+            .filter(|(c, e)| current_verdict(e, &c.code) != Some(UNSUPPORTED))
+            .map(|(c, e)| (c.start, e))
             .collect();
-        stale = entries.len() - valid.len();
-        let before = valid.len();
-        valid.retain(|(_, e)| e.verdict != UNSUPPORTED);
         unsupported = before - valid.len();
         if q.terms.is_empty() && q.paths.is_empty() {
             let mut files = BTreeMap::new();
@@ -827,6 +930,7 @@ mod tests {
             run: "run-1".into(),
             added: 5,
             verdict: String::new(),
+            offset: 0,
         }
     }
 
@@ -903,7 +1007,7 @@ mod tests {
     fn a_malformed_file_names_the_line() {
         let wiki = folder("malformed");
         assert!(read(&wiki).unwrap().is_empty());
-        let text = format!("{HEADER}\na\t1\t1\tx\tc\th\tb\tr\t2\t\na\t1\t1\tx\tc\th\tb\tr\t2\n");
+        let text = format!("{HEADER}\na\t1\t1\tx\tc\th\tb\tr\t2\t\t0\na\t1\t1\tx\tc\th\tb\tr\t2\t\n");
         fs::write(wiki.join(FILE), &text).unwrap();
         let error = read(&wiki).unwrap_err();
         assert!(error.contains("entries.tsv:3"), "{error}");
@@ -1031,7 +1135,7 @@ mod tests {
         add(&wiki, &repo, "- `a.rs:2`: b\n  `fn b()`\n", "research", "run-1").unwrap();
         let text = fs::read_to_string(wiki.join(FILE)).unwrap();
         assert_eq!(text.lines().next(), Some(HEADER));
-        assert!(text.lines().all(|l| l.split('\t').count() == 10), "{text}");
+        assert!(text.lines().all(|l| l.split('\t').count() == 11), "{text}");
         let snippets: Vec<String> = read(&wiki).unwrap().into_iter().map(|e| e.snippet).collect();
         assert_eq!(snippets, ["fn a()", "fn b()"]);
     }
@@ -1131,10 +1235,44 @@ mod tests {
     }
 
     #[test]
+    fn the_cited_range_moves_with_its_code() {
+        let (repo, wiki) = (folder("offset-repo"), folder("offset-wiki"));
+        run_git(&repo, &["init", "-q"]);
+        let code = "fn a() {\n    one();\n    let longest_line = two();\n}\nfn b() {}\n";
+        commit(&repo, "a.rs", code);
+        add(&wiki, &repo, "- `a.rs:1-4`: a calls one and two\n  `let longest_line = two();`\n  `one();`\n", "map", "run-1").unwrap();
+        // The fragment outside the range, or no range: the range starts at the fragment.
+        add(&wiki, &repo, "- `a.rs:9-10`: b\n  `fn b() {}`\n", "map", "run-1").unwrap();
+        let e = read(&wiki).unwrap();
+        assert_eq!((e[0].line, e[0].offset, e[1].line, e[1].offset), (3, 2, 5, 0));
+        fs::write(repo.join("a.rs"), format!("// x\n{code}")).unwrap();
+        let c = cited(&repo, &e[0]).unwrap();
+        assert_eq!((c.line, c.start, c.end), (4, 2, 5));
+        assert_eq!(c.code, "fn a() {\n    one();\n    let longest_line = two();\n}");
+        // Cut at the end of the file.
+        assert_eq!(cited(&repo, &e[1]).map(|c| (c.start, c.end, c.code)), Some((6, 6, "fn b() {}".to_string())));
+        assert_eq!(ask(&wiki, &repo, &["two"], &[], QUERY_LIMIT), "## a.rs\nL2-5: a calls one and two\n  `let longest_line = two();`\n  `one();`");
+        // A file of the previous layout reads with no offset.
+        let text = fs::read_to_string(wiki.join(FILE)).unwrap().replace("\tverdict\toffset\n", "\tverdict\n").replace("\t2\n", "\n").replace("\t0\n", "\n");
+        fs::write(wiki.join(FILE), text).unwrap();
+        assert!(read(&wiki).unwrap().iter().all(|e| e.offset == 0));
+    }
+
+    #[test]
     fn a_query_hides_unsupported_claims() {
-        let wrong = Entry { verdict: UNSUPPORTED.into(), ..claimed("a.rs", 2, "two", "wrong") };
-        let right = Entry { verdict: SUPPORTED.into(), ..claimed("a.rs", 1, "one", "right") };
-        let (repo, wiki) = stocked("unsupported", &[("a.rs", "one\ntwo\n")], &[right, wrong]);
+        let wrong = Entry { verdict: verdict(UNSUPPORTED, "two"), ..claimed("a.rs", 2, "two", "wrong") };
+        let right = Entry { verdict: verdict(SUPPORTED, "one"), ..claimed("a.rs", 1, "one", "right") };
+        // A verdict of the old checker, or on other code, counts as unchecked and is shown.
+        let old = Entry { verdict: UNSUPPORTED.into(), ..claimed("b.rs", 1, "three", "old") };
+        let moved = Entry { verdict: verdict(UNSUPPORTED, "four"), ..claimed("b.rs", 2, "four", "changed") };
+        let files = [("a.rs", "one\ntwo\n"), ("b.rs", "three\nfour  ();\n")];
+        let (repo, wiki) = stocked("unsupported", &files, &[right, wrong, old, moved]);
+        assert_eq!(
+            ask(&wiki, &repo, &["b.rs"], &[], QUERY_LIMIT),
+            "## b.rs\nL1: old\n  `three`\nL2: changed\n  `four`\n1 entry hidden whose code does not support its claim."
+        );
+        write(&wiki, &read(&wiki).unwrap()[..2]).unwrap();
+        fs::remove_file(wiki.join(QUERIES)).unwrap();
         assert_eq!(
             ask(&wiki, &repo, &["r"], &[], QUERY_LIMIT),
             "## a.rs\nL1: right\n  `one`\n1 entry hidden whose code does not support its claim."

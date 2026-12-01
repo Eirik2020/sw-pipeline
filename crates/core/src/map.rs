@@ -868,39 +868,29 @@ fn parse_ledger(text: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The rows (counted from 0 after the header) of `entries.tsv` whose `verdict` column, when the
-/// file has one, is `unsupported`. Read from the text, so it works with or without that column.
-fn unsupported_rows(wiki_dir: &Path) -> HashSet<usize> {
-    let Ok(text) = std::fs::read_to_string(wiki_dir.join("entries.tsv")) else { return HashSet::new() };
-    let mut lines = text.lines();
-    let Some(col) = lines.next().and_then(|h| h.split('\t').position(|c| c == "verdict")) else { return HashSet::new() };
-    lines.enumerate().filter(|(_, l)| l.split('\t').nth(col) == Some("unsupported")).map(|(i, _)| i).collect()
-}
-
 /// Checks the wiki's entries against the code under `repo` and tells which units of
 /// `units.tsv` they cite. An entry cites a unit when its lines (where its code is now) overlap
 /// the unit's lines in the same file. Entries the claim checker marked unsupported do not count.
 pub fn coverage(wiki_dir: &Path, repo: &Path) -> Result<Coverage, String> {
     let units = read_units(wiki_dir)?;
     let entries = wiki::read(wiki_dir)?;
-    let unsupported = unsupported_rows(wiki_dir);
     let mut by_path: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, u) in units.iter().enumerate() {
         by_path.entry(u.path.as_str()).or_default().push(i);
     }
     let mut cited = vec![false; units.len()];
     let mut cov = Coverage { units: units.len(), tokens: units.iter().map(|u| u.tokens).sum(), ..Default::default() };
-    for (row, e) in entries.iter().enumerate() {
-        if unsupported.contains(&row) {
-            cov.unsupported_entries += 1;
-            continue;
-        }
-        let wiki::Status::Valid { line } = wiki::check(repo, e) else {
+    for e in &entries {
+        let Some(c) = wiki::cited(repo, e) else {
             cov.stale_entries += 1;
             continue;
         };
+        if wiki::current_verdict(e, &c.code) == Some(wiki::UNSUPPORTED) {
+            cov.unsupported_entries += 1;
+            continue;
+        }
         cov.valid_entries += 1;
-        let (first, last) = (line, line + e.lines.max(1) - 1);
+        let (first, last) = (c.start, c.start + e.lines.max(1) - 1);
         let mut hit = false;
         for &i in by_path.get(e.path.as_str()).into_iter().flatten() {
             if units[i].first_line <= last && first <= units[i].last_line {
@@ -1061,16 +1051,6 @@ mod tests {
         assert!(cov.uncited.iter().all(|u| !u.id.starts_with("core/src/store.rs#impl") && u.id != "core/src/util.rs"));
         assert_eq!(cov.state("script.py"), Some("done"));
         assert_eq!(cov.mapped_uncited(), 1);
-    }
-
-    #[test]
-    fn unsupported_verdicts_are_found_by_column() {
-        let dir = repo("verdict", &[]);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("entries.tsv"), "path\tline\tverdict\na\t1\tsupported\nb\t2\tunsupported\nc\t3\t\n").unwrap();
-        assert_eq!(unsupported_rows(&dir), HashSet::from([1]));
-        std::fs::write(dir.join("entries.tsv"), "path\tline\nb\tunsupported\n").unwrap();
-        assert!(unsupported_rows(&dir).is_empty());
     }
 
     #[test]
