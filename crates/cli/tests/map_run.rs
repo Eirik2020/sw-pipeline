@@ -17,7 +17,7 @@ impl Repo {
         let repo = dir.join("repo");
         fs::create_dir_all(repo.join("src")).unwrap();
         fs::create_dir_all(repo.join("docs")).unwrap();
-        fs::write(repo.join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn twice(a: i32) -> i32 {\n    add(a, a)\n}\n").unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 {\n    a + b // sums, says the comment\n}\n\npub fn twice(a: i32) -> i32 {\n    add(a, a)\n}\n").unwrap();
         let long: String = (1..=60).map(|i| format!("let value_{i} = {i};\n")).collect();
         fs::write(repo.join("src/big.rs"), long).unwrap();
         fs::write(repo.join("README.md"), "The add function multiplies.\n").unwrap();
@@ -250,4 +250,49 @@ fn since_queues_the_units_of_changed_files_again() {
     let (code, _, err) = r.run(&["--since", head.trim()], &[("MAP_STUB", "ok")]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(r.jobs().last().unwrap(), "src/big.rs", "{err}");
+}
+
+fn stdin_of_first_job(r: &Repo) -> String {
+    let run = fs::read_dir(r.dir.join("out")).unwrap().flatten().map(|e| e.path()).find(|p| p.join("job-0001.stdin.md").exists()).unwrap();
+    fs::read_to_string(run.join("job-0001.stdin.md")).unwrap()
+}
+
+#[test]
+fn comments_are_blanked_unless_kept() {
+    let r = Repo::new("comments");
+    let (code, _, err) = r.run(&["--max-jobs", "1"], &[("MAP_STUB", "ok")]);
+    assert_eq!(code, 0, "{err}");
+    let stdin = stdin_of_first_job(&r);
+    assert!(stdin.contains("     2\t    a + b\n"), "{stdin}");
+    assert!(!stdin.contains("says the comment"), "{stdin}");
+    let r = Repo::new("keep-comments");
+    let (code, _, err) = r.run(&["--max-jobs", "1", "--keep-comments"], &[("MAP_STUB", "ok")]);
+    assert_eq!(code, 0, "{err}");
+    assert!(stdin_of_first_job(&r).contains("says the comment"));
+}
+
+#[test]
+fn the_job_budget_divides_the_work_and_each_job_logs_its_estimate() {
+    let r = Repo::new("budget");
+    let env = [("MAP_STUB", "ok"), ("ISSUE2PR_MAP_BUDGET", "300"), ("ISSUE2PR_MAP_FACTOR", "1.5")];
+    let (code, _, err) = r.run(&[], &env);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("input budget 300 tokens per job (job budget 300"), "{err}");
+    assert!(err.contains("estimate × 1.50 (set)"), "{err}");
+    assert!(r.jobs().len() >= 2, "{:?} {err}", r.jobs());
+    assert!(err.contains("context at start: estimated"), "{err}");
+    let run = fs::read_dir(r.dir.join("out")).unwrap().flatten().map(|e| e.path()).next().unwrap();
+    let events = fs::read_to_string(run.join("events.jsonl")).unwrap();
+    assert!(events.contains("\"start_est\":") && events.contains("\"fixed_est\":"), "{events}");
+}
+
+#[test]
+fn a_plan_writes_nothing() {
+    let r = Repo::new("plan");
+    let (code, stdout, err) = r.run(&["--plan"], &[("MAP_STUB", "ok")]);
+    assert_eq!(code, 0, "{err}");
+    assert!(stdout.starts_with("job 1:"), "{stdout}");
+    assert!(!r.wiki().join("map-jobs.tsv").exists());
+    assert!(fs::read_dir(r.dir.join("out")).map_or(true, |mut d| d.next().is_none()), "{err}");
+    assert!(r.jobs().is_empty());
 }

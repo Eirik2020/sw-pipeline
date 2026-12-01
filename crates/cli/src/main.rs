@@ -39,7 +39,7 @@ const USAGE: &str = "usage:
                                                in its wiki folder
   issue2pr map coverage [--repo DIR] [--json]  the share of units.tsv that valid wiki entries cite,
                                                and the units none cites
-  issue2pr map run [--repo DIR] [--since COMMIT] [--blank-comments] [--max-jobs N] [--plan]
+  issue2pr map run [--repo DIR] [--since COMMIT] [--keep-comments] [--max-jobs N] [--plan]
                                                map the units of units.tsv into the wiki, one fresh
                                                agent per budgeted job, stopped before it would compact
   issue2pr adr gate                            pass a report on stdin on; with ADR drafts, save
@@ -705,7 +705,7 @@ fn adr_cmd(args: &[String]) {
 /// `map run`: maps the units of the repository's `units.tsv` into its wiki (see `maprun`).
 fn map_run_cmd(args: &[String]) {
     let mut repo = env::current_dir().unwrap_or_else(|e| die(&format!("current folder: {e}")));
-    let (mut since, mut blank, mut plan, mut max_jobs) = (None, false, false, None);
+    let (mut since, mut blank, mut plan, mut max_jobs) = (None, true, false, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = |name: &str| it.next().cloned().unwrap_or_else(|| die(&format!("{name} needs a value\n{USAGE}")));
@@ -713,7 +713,7 @@ fn map_run_cmd(args: &[String]) {
             "--repo" => repo = PathBuf::from(value("--repo")),
             "--since" => since = Some(value("--since")),
             "--max-jobs" => max_jobs = Some(value("--max-jobs").parse().unwrap_or_else(|_| die("--max-jobs needs a number"))),
-            "--blank-comments" => blank = true,
+            "--keep-comments" => blank = false,
             "--plan" => plan = true,
             other => die(&format!("unknown argument {other}\n{USAGE}")),
         }
@@ -739,18 +739,28 @@ fn map_run_cmd(args: &[String]) {
     let skills = env::var("ISSUE2PR_SKILLS").map(PathBuf::from).unwrap_or_else(|_| repo_root().join("skills"));
     let root = out_root();
     let stamp = now_ms();
-    let out = root.join(format!("{name}-map-{stamp}"));
+    // A plan writes nothing to the runs folder: its workspace goes in a temporary folder.
+    let out = if plan {
+        env::temp_dir().join(format!("issue2pr-{name}-map-plan-{stamp}-{}", std::process::id()))
+    } else {
+        root.join(format!("{name}-map-{stamp}"))
+    };
     fs::create_dir_all(&out).unwrap_or_else(|e| die(&format!("out dir {}: {e}", out.display())));
-    telemetry::log_to(&out.join("run.log")).unwrap_or_else(|e| die(&e));
-    telemetry::log(&format!("map run on {} with {model}, wiki {}, run folder {}", repo.display(), wiki.display(), out.display()));
+    if !plan {
+        telemetry::log_to(&out.join("run.log")).unwrap_or_else(|e| die(&e));
+    }
+    telemetry::log(&format!("map {} on {} with {model}, wiki {}{}", if plan { "plan" } else { "run" }, repo.display(), wiki.display(), if plan { String::new() } else { format!(", run folder {}", out.display()) }));
     let opts = pipeline::maprun::Opts {
         repo,
         wiki,
-        out,
+        out: out.clone(),
+        runs: root,
         model,
         skill: skills.join("mapper").join("SKILL.md"),
         start_limit,
         overhead,
+        job_budget: env_or("ISSUE2PR_MAP_BUDGET", 60_000),
+        factor: env::var("ISSUE2PR_MAP_FACTOR").ok().map(|_| env_or("ISSUE2PR_MAP_FACTOR", pipeline::maprun::DEFAULT_FACTOR)),
         stop,
         agent_timeout: std::time::Duration::from_secs(env_or("ISSUE2PR_AGENT_TIMEOUT", 1800)),
         attempts: env_or("ISSUE2PR_MAP_ATTEMPTS", 3),
@@ -759,7 +769,11 @@ fn map_run_cmd(args: &[String]) {
         blank_comments: blank,
         plan_only: plan,
     };
-    match pipeline::maprun::run(&opts) {
+    let result = pipeline::maprun::run(&opts);
+    if plan {
+        let _ = fs::remove_dir_all(&out);
+    }
+    match result {
         Ok(s) => {
             let states: Vec<String> = s.states.iter().map(|(k, n)| format!("{n} {k}")).collect();
             telemetry::log(&format!("map run: {} jobs ({} stopped at the limit); units: {}", s.jobs, s.stopped, states.join(", ")));
