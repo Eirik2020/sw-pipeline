@@ -235,13 +235,16 @@ The entries are in `entries.tsv`: a header line, then one line per entry with th
 | `block` | `ISSUE2PR_BLOCK` |
 | `run` | `ISSUE2PR_RUN` |
 | `added` | Time added, in milliseconds since the Unix epoch |
-| `verdict` | What `wiki check` said: `supported`, `unsupported`, or empty when not checked yet |
+| `verdict` | What `wiki check` said, as `supported` or `unsupported`, the checker version (`v2`) and a hash of the code it judged; empty when not checked yet |
+| `offset` | How many lines the cited range starts above `line`, so the range moves with its code |
 
-A file with the old eight columns (no `lines`) is still read, each row counting as 1 line, and so is one with nine (no `verdict`), each row unchecked. The next write uses ten columns.
+A file with the old eight columns (no `lines`) is still read, each row counting as 1 line, and so are one with nine (no `verdict`, each row unchecked) and one with ten (no `offset`, each range starting at its longest fragment). The next write uses eleven columns.
 
-`wiki check` asks a small model whether each entry's code supports its claim. A matching snippet proves the code is there, not that the claim is true. The model sees only the claim and its snippet: no path, no other entry, no file, no tools, no MCP servers and no CLAUDE.md (it runs with its own short system prompt in an empty folder). It answers `SUPPORTED` or `UNSUPPORTED` and one sentence why, and the verdict goes in the `verdict` column of every entry with that claim and snippet. By default only unchecked entries are asked; `--all` asks them all again. `--model` defaults to `haiku`, `--jobs` (calls at once) to 4, and `--limit` caps the number of calls. It runs `claude -p` with `ANTHROPIC_API_KEY` removed, so it always uses the subscription login, never API credits. Each judged claim prints one line (verdict, `path:line`, claim, reason), then a summary. Verdicts are saved every 10 claims and at the end, re-reading the file first, so a stop loses little and entries added meanwhile are kept. A failed call leaves its entry unchecked for the next run. Each call appends one JSON object to `checks.jsonl` in the wiki folder: time, model, path, line, claim, snippet, verdict, reason (or error), the raw reply, cost, usage and wall time.
+`wiki add` keeps the cited range where the agent put it: when the longest fragment is inside `path:N-M`, the range starts `offset` lines above it, wherever the fragment moves. Otherwise the range starts at the fragment. `wiki query` shows the range from that start.
 
-A verdict sticks while the entry's claim and snippet stay the same: `wiki add` of the same claim on the same code keeps it, and a new claim, or a claim or snippet that `wiki prune` rewrites, starts unchecked. `wiki query` hides `unsupported` entries; they stay in the file, and the query log counts them.
+`wiki check` asks a small model whether each entry's cited lines support its claim. A matching snippet proves the code is there, not that the claim is true. For each valid entry the check reads the whole cited range from the current file (located through the fragments, as validity is, `lines` long, at most 200 lines shown), so a citation should hold all the code its claim rests on. The model sees only the claim and those lines: no path, no other entry, no tools, no MCP servers and no CLAUDE.md (it runs with its own short system prompt in an empty folder). The prompt tells it that anything the lines do not show makes the claim unsupported. It must answer with a short reason and then a last line that is exactly `SUPPORTED` or `UNSUPPORTED`; any other reply is a failure, and the entry stays unchecked. The verdict goes in the `verdict` column of every entry with that claim and code. By default only entries without a current verdict are asked; `--all` asks every valid entry again. Stale entries are skipped. `--model` defaults to `haiku`, `--jobs` (calls at once) to 4, and `--limit` caps the number of calls. It runs `claude -p` with `ANTHROPIC_API_KEY` removed, so it always uses the subscription login, never API credits. Each judged claim prints one line (verdict, `path:start-end`, claim, reason), then a summary. Verdicts are saved every 10 claims and at the end, re-reading the file first, so a stop loses little and entries added meanwhile are kept. Each call appends one JSON object to `checks.jsonl` in the wiki folder: time, model, checker version, path, range, claim, code, verdict, reason (or error), the raw reply, cost, usage and wall time.
+
+A verdict counts only while it is current: made by this version of the checker (verdicts of the first checker, which judged the fragments alone, and bare `supported`/`unsupported` values count as unchecked) on the same cited code, whitespace aside. When the code in the range changes, the entry counts as unchecked again. `wiki add` of the same claim on the same code keeps the verdict, and a new claim, or a claim or snippet that `wiki prune` rewrites, starts unchecked. `wiki query` hides entries with a current `unsupported` verdict; they stay in the file, and the query log counts them. `map coverage` does not count them either.
 
 Each query appends one JSON object to `queries.jsonl` in the same folder, so that runs can measure whether the wiki is used. Nothing is logged when the wiki is off or its folder does not exist. A query that cannot be logged is still answered, with a warning on stderr.
 
@@ -255,7 +258,7 @@ Each query appends one JSON object to `queries.jsonl` in the same folder, so tha
 | `matched` | Valid entries that matched; for the index, all valid entries (unsupported ones excluded in both) |
 | `shown` | Entries printed; 0 for the index |
 | `stale` | All stale entries in the wiki, whether or not they would match |
-| `unsupported` | All valid entries hidden because `wiki check` found their claim unsupported |
+| `unsupported` | All valid entries hidden because their current `wiki check` verdict is unsupported |
 
 ### Mapping a whole repository
 
@@ -279,7 +282,7 @@ issue2pr map coverage [--repo DIR] [--json]
 | `tokens` | The estimated tokens of its lines (characters / 4) |
 | `deps` | The ids of the units it uses, comma-separated, empty for none |
 
-`map coverage` reads `units.tsv` and `entries.tsv`, checks each entry against the code, and prints the share of units (and of their tokens) that at least one valid entry cites, then each unit none cites. An entry cites a unit when its lines, where its code is now, overlap the unit's lines. Stale entries do not count, nor do entries whose `verdict` column, when `entries.tsv` has one, is `unsupported`. When the mapping ledger `map-jobs.tsv` is in the wiki folder, each uncited unit also shows its last state there, and the count of uncited units marked `done` or `empty` is printed. `--json` prints the same as a JSON object.
+`map coverage` reads `units.tsv` and `entries.tsv`, checks each entry against the code, and prints the share of units (and of their tokens) that at least one valid entry cites, then each unit none cites. An entry cites a unit when its lines, where its code is now, overlap the unit's lines. Stale entries do not count, nor do entries with a current `unsupported` verdict (see `wiki check`). An entry's lines are its cited range where its code is now. When the mapping ledger `map-jobs.tsv` is in the wiki folder, each uncited unit also shows its last state there, and the count of uncited units marked `done` or `empty` is printed. `--json` prints the same as a JSON object.
 
 The second part, `issue2pr map run`, fills the wiki from the units with agents that are stopped before they would compact. It reads `units.tsv` in the wiki folder and runs in the target repository, or on `--repo DIR`:
 

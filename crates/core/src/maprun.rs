@@ -336,7 +336,8 @@ fn render(ws: &Path, u: &Unit) -> Option<String> {
 fn facts(entries: &[wiki::Entry], u: &Unit) -> String {
     let mut out = String::new();
     for e in entries.iter().filter(|e| e.path == u.path && e.line >= u.first && e.line <= u.last) {
-        let at = if e.lines > 1 { format!("{}-{}", e.line, e.line + e.lines - 1) } else { e.line.to_string() };
+        let start = e.start(e.line);
+        let at = if e.lines > 1 { format!("{}-{}", start, start + e.lines - 1) } else { start.to_string() };
         out.push_str(&format!("- `{}:{at}`: {}\n", e.path, e.claim));
         for s in e.snippet.lines() {
             out.push_str(&format!("    `{s}`\n"));

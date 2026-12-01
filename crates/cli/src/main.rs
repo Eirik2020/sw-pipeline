@@ -32,7 +32,7 @@ const USAGE: &str = "usage:
                                                show the valid wiki entries that match, or an index
   issue2pr wiki check [--all] [--model M] [--jobs N] [--limit N]
                                                ask a small model (haiku) whether each unchecked
-                                               entry's snippet supports its claim; keep the verdict
+                                               entry's cited lines support its claim; keep the verdict
   issue2pr map units [--repo DIR] [--split N] [--stdout]
                                                cut the repository into units (whole files, or the
                                                symbols of a file above N tokens) and write units.tsv
@@ -378,10 +378,10 @@ fn wiki_cmd(args: &[String]) {
                 return;
             };
             let print = |line: &str| println!("{line}");
-            let r = claims::check(&folder, &opts, &print).unwrap_or_else(|e| die(&e));
+            let r = claims::check(&folder, &repo(), &opts, &print).unwrap_or_else(|e| die(&e));
             println!(
-                "checked {} claims with {}: {} supported, {} unsupported, {} failed; {} unchecked left",
-                r.checked, opts.model, r.supported, r.unsupported, r.failed, r.unchecked
+                "checked {} claims with {}: {} supported, {} unsupported, {} failed; {} unchecked left, {} stale entries skipped",
+                r.checked, opts.model, r.supported, r.unsupported, r.failed, r.unchecked, r.stale
             );
         }
         _ => die(USAGE),
