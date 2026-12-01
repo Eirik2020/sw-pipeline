@@ -51,7 +51,7 @@ pub struct Entry {
     pub lines: usize,
     /// The code fragments the claim rests on, one per line.
     pub snippet: String,
-    /// What is said about the code, without the code it cites.
+    /// What is said about the code, without the code appended to it.
     pub claim: String,
     /// The commit that was checked out when the entry was added.
     pub commit: String,
@@ -287,7 +287,7 @@ fn unescape(s: &str) -> Result<String, String> {
 }
 
 /// The cited bullets of a report that have at least one code fragment, each claim without the
-/// code it cites.
+/// cited code appended after it (see `strip_code`).
 pub fn parse(text: &str) -> Vec<Cited> {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
@@ -396,36 +396,40 @@ fn collapse(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `claim` without the code it cites: each backticked span that repeats a fragment of `snippet`,
-/// whitespace aside, is removed. Weak fragments stay, as they are prose. A ` / `, `...` or `…`
-/// between two removed spans goes with them, and the result is trimmed. The claim is kept as it
-/// is when nothing is removed, or when only separators would be left.
+/// `claim` without the cited code appended to it: backticked spans that repeat a fragment of
+/// `snippet`, whitespace aside, are removed when they come after a finished sentence at the end of
+/// the claim, along with a `/`, `...` or `…` between two of them. All other spans stay, since
+/// removing them could break the sentence. Weak fragments stay too, as they are prose.
 fn strip_code(claim: &str, snippet: &str) -> String {
     let cited: HashSet<String> = snippet.split('\n').filter(|f| !is_weak(f)).map(collapse).collect();
-    let mut removed: Vec<Range<usize>> = Vec::new();
+    let mut last: Option<Range<usize>> = None;
     for (range, span) in located(claim) {
         if !cited.contains(&collapse(span)) {
             continue;
         }
-        match removed.last_mut() {
-            Some(last) if matches!(claim[last.end..range.start].trim(), "" | "/" | "..." | "…") => last.end = range.end,
-            _ => removed.push(range),
+        match &mut last {
+            Some(run) if matches!(claim[run.end..range.start].trim(), "" | "/" | "..." | "…") => run.end = range.end,
+            _ => last = Some(range),
         }
     }
-    if removed.is_empty() {
-        return claim.to_string();
+    match last {
+        Some(run) if claim[run.end..].trim().is_empty() && ends_sentence(&claim[..run.start]) => {
+            claim[..run.start].trim().to_string()
+        }
+        _ => claim.to_string(),
     }
-    let mut left = String::with_capacity(claim.len());
-    let mut from = 0;
-    for range in removed {
-        left.push_str(&claim[from..range.start]);
-        from = range.end;
-    }
-    left.push_str(&claim[from..]);
-    if left.chars().all(|c| c.is_whitespace() || matches!(c, '/' | '.' | '…')) {
-        return claim.to_string();
-    }
-    left.trim().to_string()
+}
+
+/// Whether `text` ends a sentence: with `.`, `!` or `?`, but not with an ellipsis or an
+/// abbreviation that leads into an example, and with something said before it.
+fn ends_sentence(text: &str) -> bool {
+    let text = text.trim_end();
+    let word = text.split_whitespace().next_back().unwrap_or_default().to_lowercase();
+    let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+    text.ends_with(['.', '!', '?'])
+        && !text.ends_with("..")
+        && !matches!(word, "e.g." | "i.e." | "cf." | "vs.")
+        && text.contains(char::is_alphanumeric)
 }
 
 /// A single token with at most one punctuation character besides `_` and `:`.
@@ -600,10 +604,10 @@ pub fn add(wiki: &Path, repo: &Path, report: &str, block: &str, run: &str) -> Re
 }
 
 /// Cleans the store: drops the weak fragments that stand next to others, strips from each claim
-/// the code it cites, merges the entries that share path and either snippet or current line (the
-/// newest wins; a stale entry has no current line), and removes the stale entries whose commit is
-/// in the HEAD of the repository `repo` is in. A stale entry from a commit HEAD does not contain,
-/// such as an unmerged branch, is kept: its code may still arrive.
+/// the cited code appended to it, merges the entries that share path and either snippet or current
+/// line (the newest wins; a stale entry has no current line), and removes the stale entries whose
+/// commit is in the HEAD of the repository `repo` is in. A stale entry from a commit HEAD does not
+/// contain, such as an unmerged branch, is kept: its code may still arrive.
 pub fn prune(wiki: &Path, repo: &Path) -> Result<PruneReport, String> {
     let mut entries = read(wiki)?;
     let (root, head) = root_and_head(repo)?;
@@ -985,12 +989,59 @@ mod tests {
         assert_eq!(claim(usage), "the usage text describes prune.");
         assert_eq!(claim("- `a.rs:1`: `a()` / `b()`"), "`a()` / `b()`");
         for separator in [" ", " / ", " ... ", " … "] {
-            assert_eq!(claim(&format!("- `a.rs:1`: calls `a()`{separator}`b()`")), "calls", "{separator}");
+            let appended = format!("- `a.rs:1`: calls it. `a()`{separator}`b()`");
+            assert_eq!(claim(&appended), "calls it.", "{separator}");
+            let inside = format!("calls `a()`{separator}`b()`");
+            assert_eq!(claim(&format!("- `a.rs:1`: {inside}")), inside, "{separator}");
         }
-        // A weak span stays, and so does the separator next to it.
-        assert_eq!(claim("- `a.rs:1`: `a()` / `prune` calls"), "/ `prune` calls");
+        for end in ["!", "?"] {
+            assert_eq!(claim(&format!("- `a.rs:1`: calls it{end} `a()`")), format!("calls it{end}"));
+        }
+        // Spans that are part of a sentence, or not appended after one, stay.
+        for kept in [
+            "`a()` / `prune` calls",
+            "see e.g. `a()`",
+            "see (e.g. `a()`",
+            "and so... `a()`",
+            "it calls: `a()`",
+            "Done. `a()` runs next.",
+            "Done. `a()`.",
+            "calls it `a()`",
+            "Done. `a()` / `prune`",
+        ] {
+            assert_eq!(claim(&format!("- `a.rs:1`: {kept}")), kept);
+        }
+        let kept = "runs `fn  a()` before `b()`";
+        assert_eq!(claim(&format!("- `a.rs:1`: {kept}\n  `fn a()`")), kept);
         // Whitespace does not count, and code the snippet lacks stays.
-        assert_eq!(claim("- `a.rs:1`: runs `fn  a()` before `b()`\n  `fn a()`"), "runs  before `b()`");
+        assert_eq!(claim("- `a.rs:1`: runs. `fn  a()`\n  `fn a()`"), "runs.");
+        assert_eq!(claim("- `a.rs:1`: runs. `b()`\n  `fn a()`"), "runs. `b()`");
+    }
+
+    #[test]
+    fn a_cited_subject_stays_in_its_claim() {
+        let claim = "The `[dependencies]` section is empty, so the manifest declares no external dependencies.";
+        let cited = &parse(&format!("- `Cargo.toml:7`: {claim}\n  `[dependencies]`"))[0];
+        assert_eq!((cited.claim.as_str(), cited.snippet.as_str()), (claim, "[dependencies]"));
+    }
+
+    #[test]
+    fn prune_leaves_claims_with_cited_code_inside() {
+        let (repo, wiki) = (folder("inside-repo"), folder("inside-wiki"));
+        run_git(&repo, &["init", "-q"]);
+        for dir in ["a", "b"] {
+            fs::create_dir(repo.join(dir)).unwrap();
+            commit(&repo, &format!("{dir}/Cargo.toml"), "[dependencies]\n# none\n");
+        }
+        let judged = |path: &str, claim: &str| Entry { verdict: SUPPORTED.into(), ..claimed(path, 1, "[dependencies]", claim) };
+        let entries = [
+            judged("a/Cargo.toml", "The `[dependencies]` section is empty, so the manifest declares no external dependencies."),
+            // As an earlier version stored it; it is not repaired, nor damaged further.
+            judged("b/Cargo.toml", "The  section is empty, so the manifest declares no external dependencies."),
+        ];
+        write(&wiki, &entries).unwrap();
+        assert_eq!(prune(&wiki, &repo).unwrap(), PruneReport { removed: 0, merged: 0 });
+        assert_eq!(read(&wiki).unwrap(), entries);
     }
 
     #[test]
@@ -1125,9 +1176,9 @@ mod tests {
         let verdicts = || read(&wiki).unwrap().into_iter().map(|e| (e.claim, e.verdict)).collect::<Vec<_>>();
         assert_eq!(verdicts(), [("a".into(), SUPPORTED.to_string()), ("b is new".into(), String::new())]);
         // A claim that prune rewrites loses its verdict.
-        write(&wiki, &[judged("calls `fn a()`", "fn a()"), judged("b", "fn b()")]).unwrap();
+        write(&wiki, &[judged("calls it. `fn a()`", "fn a()"), judged("b", "fn b()")]).unwrap();
         prune(&wiki, &repo).unwrap();
-        assert_eq!(verdicts(), [("calls".into(), String::new()), ("b".into(), SUPPORTED.to_string())]);
+        assert_eq!(verdicts(), [("calls it.".into(), String::new()), ("b".into(), SUPPORTED.to_string())]);
     }
 
     #[test]
